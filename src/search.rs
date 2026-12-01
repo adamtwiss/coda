@@ -746,6 +746,14 @@ tunables!(
     // movers (a queen threatening a minor) harder and sharpens the contrast
     // between favourable and even threats; < 100 flattens it.
     (OFFENSE_MOVER_W_PCT, 99, 25, 400, 20.0, false),
+    // Good/bad capture split in the move picker: the SEE bar a capture must
+    // clear is moved by its capture history, and this is how far, in
+    // see_value units, a saturated entry (±MAX_HISTORY) moves it. Bounded by
+    // 0 (history ignored, pure SEE >= 0) and see_value(QUEEN) (no single
+    // capture can lose more, so history at its limit overrules SEE
+    // entirely). Seeded at see_value(ROOK); both ends of the rook..queen
+    // span were measured as fixed values before this became tunable.
+    (CAPT_SEE_HIST_SCALE, 640, 0, 1200, 120.0, false),
     // --- Pruning depth gates ---
     // These are sensitive to eval quality and want re-calibrating after a net
     // change, which is why they are tunable rather than hardcoded.

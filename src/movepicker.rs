@@ -600,6 +600,7 @@ impl MovePicker {
         self.bad_len = 0;
 
         let history = unsafe { &*self.history };
+        let see_hist_scale = crate::search::CAPT_SEE_HIST_SCALE.load(std::sync::atomic::Ordering::Relaxed);
 
         for i in 0..generated {
             let m = self.moves.get(i);
@@ -607,7 +608,8 @@ impl MovePicker {
                 continue;
             }
             // Dynamic SEE threshold: captures with strong history get a more
-            // forgiving threshold. Use captHist only (not MVV) to avoid inflation.
+            // forgiving threshold, captures with poor history a stricter one.
+            // Use captHist only (not MVV) to avoid inflation.
             let capt_hist = capt_hist_score_static(board, history, m);
             // In flat QS ordering, history also helps decide which captures
             // survive the searched-move budget. Give it 1.25x weight here as
@@ -627,7 +629,9 @@ impl MovePicker {
                 kept += 1;
                 continue;
             }
-            let see_threshold = -capt_hist / 18;
+            // capt_hist lives in ±MAX_HISTORY (gravity update), so a
+            // saturated entry moves the bar by exactly CAPT_SEE_HIST_SCALE.
+            let see_threshold = -capt_hist * see_hist_scale / MAX_HISTORY;
             if !see_ge(board, m, see_threshold) {
                 // Bad capture. The 256 cap must stay generous: a smaller one
                 // silently drops moves in pathological tactical positions
