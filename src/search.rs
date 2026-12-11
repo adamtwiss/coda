@@ -3963,7 +3963,7 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
     {
         let pmax = THREAT_REFRESH_PIECE_MAX.load(Ordering::Relaxed);
         let pieces = board.occupied().count_ones() as i32;
-        crate::threat_accum::set_refresh_mode(pmax > 0 && pieces <= pmax);
+        crate::threat_accum::REFRESH_MODE.store(pmax > 0 && pieces <= pmax, Ordering::Relaxed);
     }
     board.generate_threat_deltas = info.nnue_net.as_ref().is_some_and(|n| n.has_threats)
         && !crate::threat_accum::refresh_mode()
@@ -4206,7 +4206,7 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
     {
         let pmax = THREAT_REFRESH_PIECE_MAX.load(Ordering::Relaxed);
         let pieces = board.occupied().count_ones() as i32;
-        crate::threat_accum::set_refresh_mode(pmax > 0 && pieces <= pmax);
+        crate::threat_accum::REFRESH_MODE.store(pmax > 0 && pieces <= pmax, Ordering::Relaxed);
     }
     board.generate_threat_deltas = info.nnue_net.as_ref().is_some_and(|n| n.has_threats)
         && !crate::threat_accum::refresh_mode()

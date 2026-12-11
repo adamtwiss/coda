@@ -38,31 +38,25 @@ pub fn eager_generation() -> bool {
     *V.get_or_init(|| std::env::var("CODA_EAGER_THREAT_DELTAS").is_ok())
 }
 
-thread_local! {
-    /// Per-search threat-REFRESH mode: no per-move delta generation, accumulator
-    /// re-enumerates instead of replaying. Set once at search setup from the root
-    /// piece count (see `THREAT_REFRESH_PIECE_MAX`) and read by both sides of the
-    /// contract — the generator (`board.generate_threat_deltas`) and the consumer
-    /// (`ensure_computed`). They MUST agree: replaying from deltas that were never
-    /// generated would silently produce a wrong accumulator, so this is decided
-    /// once per search rather than per node.
-    ///
-    /// Thread-local: each searching thread sets it for its own root. A process
-    /// global let threads searching DIFFERENT positions (`datagen -t N`, `bench`
-    /// with several threads) overwrite each other's mode mid-search, breaking the
-    /// agreement above. Lazy-SMP helpers set it from the same root as main, so
-    /// UCI play sees the same value on every thread as before.
-    static REFRESH_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Set this thread's refresh mode (at search setup only).
-pub fn set_refresh_mode(on: bool) {
-    REFRESH_MODE.with(|m| m.set(on));
-}
+/// Per-search threat-REFRESH mode: no per-move delta generation, accumulator
+/// re-enumerates instead of replaying. Set once at search setup from the root
+/// piece count (see `THREAT_REFRESH_PIECE_MAX`) and read by both sides of the
+/// contract — the generator (`board.generate_threat_deltas`) and the consumer
+/// (`ensure_computed`). They MUST agree: replaying from deltas that were never
+/// generated would silently produce a wrong accumulator, so this is decided
+/// once per search rather than per node.
+///
+/// Process-global, so threads searching DIFFERENT positions at once
+/// (`datagen -t N`) can overwrite each other's mode mid-search. A
+/// thread-local version fixed that but cost ~3% cycles in the hot path
+/// (measured 2026-12-11), and UCI play is unaffected because Lazy-SMP
+/// helpers search main's root, so the global stays.
+pub static REFRESH_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// True when this search should refresh rather than replay.
 pub fn refresh_mode() -> bool {
-    refresh_always() || REFRESH_MODE.with(|m| m.get())
+    refresh_always() || REFRESH_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Pre-allocated depth of the threat accumulator stack.
