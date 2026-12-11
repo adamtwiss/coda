@@ -6029,7 +6029,14 @@ fn negamax(
                 if halfmove_ok && !child_disagrees {
                     match tt_entry.flag {
                         TT_FLAG_LOWER => {
-                            if beta - alpha_orig == 1 && tt_score > alpha {
+                            // At a zero window, raising alpha to a lower bound
+                            // above it collapses the window, i.e. it IS a
+                            // fail-high cutoff. Apply the same node-type rule as
+                            // the direct cutoff above (`cut_node ||
+                            // !score_above_beta`): at an expected all-node a
+                            // fail-high entry must not cut, so it must not
+                            // narrow its way into one either.
+                            if beta - alpha_orig == 1 && tt_score > alpha && cut_node {
                                 alpha = tt_score;
                             }
                         }
