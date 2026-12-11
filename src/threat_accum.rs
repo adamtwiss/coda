@@ -38,19 +38,31 @@ pub fn eager_generation() -> bool {
     *V.get_or_init(|| std::env::var("CODA_EAGER_THREAT_DELTAS").is_ok())
 }
 
-/// Per-search threat-REFRESH mode: no per-move delta generation, accumulator
-/// re-enumerates instead of replaying. Set once at search setup from the root
-/// piece count (see `THREAT_REFRESH_PIECE_MAX`) and read by both sides of the
-/// contract — the generator (`board.generate_threat_deltas`) and the consumer
-/// (`ensure_computed`). They MUST agree: replaying from deltas that were never
-/// generated would silently produce a wrong accumulator, so this is decided
-/// once per search rather than per node.
-pub static REFRESH_MODE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Per-search threat-REFRESH mode: no per-move delta generation, accumulator
+    /// re-enumerates instead of replaying. Set once at search setup from the root
+    /// piece count (see `THREAT_REFRESH_PIECE_MAX`) and read by both sides of the
+    /// contract — the generator (`board.generate_threat_deltas`) and the consumer
+    /// (`ensure_computed`). They MUST agree: replaying from deltas that were never
+    /// generated would silently produce a wrong accumulator, so this is decided
+    /// once per search rather than per node.
+    ///
+    /// Thread-local: each searching thread sets it for its own root. A process
+    /// global let threads searching DIFFERENT positions (`datagen -t N`, `bench`
+    /// with several threads) overwrite each other's mode mid-search, breaking the
+    /// agreement above. Lazy-SMP helpers set it from the same root as main, so
+    /// UCI play sees the same value on every thread as before.
+    static REFRESH_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Set this thread's refresh mode (at search setup only).
+pub fn set_refresh_mode(on: bool) {
+    REFRESH_MODE.with(|m| m.set(on));
+}
 
 /// True when this search should refresh rather than replay.
 pub fn refresh_mode() -> bool {
-    refresh_always() || REFRESH_MODE.load(std::sync::atomic::Ordering::Relaxed)
+    refresh_always() || REFRESH_MODE.with(|m| m.get())
 }
 
 /// Pre-allocated depth of the threat accumulator stack.
