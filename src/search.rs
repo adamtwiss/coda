@@ -6829,9 +6829,10 @@ fn negamax(
     // PV TT-move depth floor. At a PV node the TT move is searched first and
     // full-window, so its search IS the PV line. When that move comes from an
     // entry we have strong reason to trust, a new_depth of 0 would hand it to
-    // qsearch, which sees captures and evasions only: a quiet TT move is then
-    // scored by the child's stand-pat, discarding exactly the line the entry
-    // vouched for. Flooring its new_depth at one ply restores a real reply
+    // qsearch, which searches captures, evasions and at most its own TT move
+    // (quiet or not; #5413 measured excluding quiet TT moves there at -1.6):
+    // the reply line is then mostly scored by the child's stand-pat,
+    // discarding exactly the line the entry vouched for. Flooring its new_depth at one ply restores a real reply
     // search for one move per PV node, which is cheap.
     //
     // "Strong reason to trust" reuses Coda's own thresholds, not a new knob:
