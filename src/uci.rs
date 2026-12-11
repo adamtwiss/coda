@@ -394,6 +394,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 ponder_bank_ms = 0;
                 last_hit = false;
                 last_tm = None;
+                ponder_limits = None;
                 // Wait for any active search to finish before clearing state
                 if let Some(handle) = search_handle.take() {
                     suppress_bestmove.store(true, Ordering::Relaxed);
@@ -1114,6 +1115,14 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 // detect "was a ponder" via the handle alone).
                 if ponder_limits.is_some() {
                     pondermiss_pending = true;
+                    // The abandoned ponder search was paid a share of the
+                    // ponder bank at its `go ponder` and never got to use it;
+                    // refund it, otherwise every miss leaks 1/PONDER_BANK_SPREAD
+                    // of the bank. Nothing to settle for this move either.
+                    if let Some(prev) = last_tm.take() {
+                        ponder_bank_ms += prev.credit;
+                    }
+                    ponder_limits = None;
                 }
                 // Wait for search thread to finish and recover SearchInfo
                 if let Some(handle) = search_handle.take() {

@@ -2140,6 +2140,15 @@ impl SearchInfo {
                 // `soft + slice` = "elapsed exceeds soft by 2×" in the
                 // post-hit frame regardless of how long the ponder ran.
                 let ph_soft = self.ponderhit_soft.load(Ordering::Relaxed);
+                // A root fail-low that began BEFORE the ponderhit never armed
+                // the suspension: ph_fl_on_root_fail_low returns early outside
+                // a post-hit frame. Main (the only thread that sets
+                // root_fail_low) arms it here on its first post-hit check
+                // instead. Same thread as the resolve-branch clear, so the
+                // two cannot race.
+                if ph_soft > 0 && !self.silent && self.root_fail_low.load(Ordering::Relaxed) {
+                    self.ph_fl_active.store(true, Ordering::Relaxed);
+                }
                 if ph_soft > 0 && !self.ph_fl_active.load(Ordering::Relaxed) {
                     // FL-EXT v3: while the MAIN thread's root fail-low is
                     // unresolved the soft band is suspended (SF: fail-low
