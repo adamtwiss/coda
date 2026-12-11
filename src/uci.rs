@@ -1798,7 +1798,7 @@ fn parse_go(tokens: &[&str]) -> SearchLimits {
             }
             "infinite" => {
                 limits.infinite = true;
-                limits.depth = 100;
+                limits.depth = crate::search::ROOT_DEPTH_MAX;
             }
             _ => {}
         }
