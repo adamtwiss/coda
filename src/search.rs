@@ -746,6 +746,16 @@ tunables!(
     // movers (a queen threatening a minor) harder and sharpens the contrast
     // between favourable and even threats; < 100 flattens it.
     (OFFENSE_MOVER_W_PCT, 99, 25, 400, 20.0, false),
+    // Good/bad capture split in the move picker: the SEE bar a capture must
+    // clear is moved by its capture history, and this is how far, in
+    // see_value units, a saturated entry (±MAX_HISTORY) moves it. Bounded by
+    // 0 (history ignored, pure SEE >= 0) and see_value(QUEEN) (no single
+    // capture can lose more, so history at its limit overrules SEE
+    // entirely). The value comes from non-regression SPRTs of fixed
+    // scales against the previous behaviour (910 on this scale):
+    // 640 -1.0 (#5292), 800 +1.7 pass (#5332), 1000 -2.5 (#5333),
+    // 1200 -1.8 (#5328). A one-parameter SPSA could not resolve it (#5330).
+    (CAPT_SEE_HIST_SCALE, 800, 0, 1200, 120.0, false),
     // --- Pruning depth gates ---
     // These are sensitive to eval quality and want re-calibrating after a net
     // change, which is why they are tunable rather than hardcoded.
