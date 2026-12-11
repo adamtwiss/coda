@@ -3963,7 +3963,7 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
     {
         let pmax = THREAT_REFRESH_PIECE_MAX.load(Ordering::Relaxed);
         let pieces = board.occupied().count_ones() as i32;
-        crate::threat_accum::REFRESH_MODE.store(pmax > 0 && pieces <= pmax, Ordering::Relaxed);
+        crate::threat_accum::set_refresh_mode(pmax > 0 && pieces <= pmax);
     }
     board.generate_threat_deltas = info.nnue_net.as_ref().is_some_and(|n| n.has_threats)
         && !crate::threat_accum::refresh_mode()
@@ -4101,14 +4101,15 @@ fn pv_target_plies(score: i32, depth: i32) -> usize {
 }
 
 /// Build the UCI PV string from `info.pv_table[0]`, extended via the TT when the
-/// stored line is shorter than `target_depth`. Mirrors the per-iteration PV
+/// stored line is shorter than `target_depth` (`score` is the line's own
+/// score: it sets the target for mate lines). Mirrors the per-iteration PV
 /// extraction in the ID loop EXACTLY (same legality guard — printing an illegal
 /// PV move is a critical bug, see the ID-loop comment). Stops at the first move
 /// not legal in the walked position and at threefold repetition. Used for the
 /// final search-end info line so the LAST line a GUI sees carries a full,
 /// bestmove-consistent PV (some broadcast parsers, e.g. CCRL, show the PV from
 /// the latest info line, so a PV-less final line displayed as a short/empty PV).
-fn build_pv_string(info: &SearchInfo, board: &Board, target_depth: i32) -> String {
+fn build_pv_string(info: &SearchInfo, board: &Board, target_depth: i32, score: i32) -> String {
     let mut pv_str = String::new();
     let mut seen_hashes: Vec<u64> = board.undo_stack.iter().map(|u| u.hash).collect();
     seen_hashes.push(board.hash);
@@ -4137,11 +4138,13 @@ fn build_pv_string(info: &SearchInfo, board: &Board, target_depth: i32) -> Strin
     }
 
     {
-        let target = pv_target_plies(info.last_score, target_depth);
+        let target = pv_target_plies(score, target_depth);
         while pv_moves < target {
-            if seen_hashes.iter().filter(|&&h| h == pv_board.hash).count() >= 2 { break; }
+            // The current position's hash is already in `seen_hashes` (the
+            // table walk above pushed it, or it is the root). Pushing it again
+            // here, as this loop used to, counted the junction twice and cut the
+            // PV at its first return there as if it were a threefold.
             if pv_board.halfmove >= 100 { break; }
-            seen_hashes.push(pv_board.hash);
 
             let pv_tt = info.tt.probe(pv_board.hash);
             if !pv_tt.hit || pv_tt.best_move == NO_MOVE { break; }
@@ -4159,6 +4162,8 @@ fn build_pv_string(info: &SearchInfo, board: &Board, target_depth: i32) -> Strin
             pv_str.push_str(&pv_board.uci_move(found));
             pv_board.make_move(found);
             pv_moves += 1;
+            if seen_hashes.iter().filter(|&&h| h == pv_board.hash).count() >= 2 { break; }
+            seen_hashes.push(pv_board.hash);
         }
     }
 
@@ -4173,7 +4178,7 @@ fn emit_final_info(info: &SearchInfo, board: &Board, nodes: u64) {
     let elapsed = info.start_time.elapsed().as_millis() as u64;
     let nps = if elapsed > 0 { nodes * 1000 / elapsed } else { 0 };
     let score_str = crate::tt::format_uci_score(info.last_score, crate::tt::wdl_material(board));
-    let pv_str = build_pv_string(info, board, info.completed_depth);
+    let pv_str = build_pv_string(info, board, info.completed_depth, info.last_score);
     if pv_str.is_empty() {
         println!(
             "info depth {} seldepth {} {} nodes {} nps {} time {} hashfull {} tbhits {}",
@@ -4201,7 +4206,7 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
     {
         let pmax = THREAT_REFRESH_PIECE_MAX.load(Ordering::Relaxed);
         let pieces = board.occupied().count_ones() as i32;
-        crate::threat_accum::REFRESH_MODE.store(pmax > 0 && pieces <= pmax, Ordering::Relaxed);
+        crate::threat_accum::set_refresh_mode(pmax > 0 && pieces <= pmax);
     }
     board.generate_threat_deltas = info.nnue_net.as_ref().is_some_and(|n| n.has_threats)
         && !crate::threat_accum::refresh_mode()
@@ -4915,9 +4920,11 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
             {
                 let target = pv_target_plies(prev_score, depth);
                 while pv_moves < target {
-                    if seen_hashes.iter().filter(|&&h| h == pv_board.hash).count() >= 2 { break; }
+                    // The current position's hash is already in `seen_hashes` (the
+                    // table walk above pushed it, or it is the root). Pushing it again
+                    // here, as this loop used to, counted the junction twice and cut the
+                    // PV at its first return there as if it were a threefold.
                     if pv_board.halfmove >= 100 { break; }
-                    seen_hashes.push(pv_board.hash);
 
                     let pv_tt = info.tt.probe(pv_board.hash);
                     if !pv_tt.hit || pv_tt.best_move == NO_MOVE { break; }
@@ -4935,6 +4942,8 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
                     pv_str.push_str(&pv_board.uci_move(found));
                     pv_board.make_move(found);
                     pv_moves += 1;
+                    if seen_hashes.iter().filter(|&&h| h == pv_board.hash).count() >= 2 { break; }
+                    seen_hashes.push(pv_board.hash);
                 }
             }
         }
@@ -5025,7 +5034,7 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
                 // live illegal-PV emitter for anyone running MultiPV>1.
                 // Printing an illegal PV move is a critical bug, so this logic
                 // is shared, not re-derived.
-                let line_pv = build_pv_string(info, board, depth);
+                let line_pv = build_pv_string(info, board, depth, sc);
                 let line_score = crate::tt::format_uci_score(sc, crate::tt::wdl_material(board));
                 let s_elapsed = info.start_time.elapsed().as_millis() as u64;
                 let s_global = info.global_nodes.load(Ordering::Relaxed)
@@ -5889,6 +5898,10 @@ fn negamax(
     if info.excluded_move[ply_u] == NO_MOVE {
         info.tt_pv_stack[ply_u] = tt_pv;
     }
+
+    // This node's halfmove clock, for converting its TT score later in the
+    // move loop, where `board` already holds the child position.
+    let node_halfmove = board.halfmove;
 
     if tt_hit {
         tt_move = tt_entry.best_move;
@@ -7406,7 +7419,7 @@ let singular_beta = tt_score_local - depth;
 
                 // LMR correction: TT bound already below alpha.
                 if tt_hit && tt_entry.flag != TT_FLAG_NONE {
-                    let tt_score_node = score_from_tt(tt_entry.score, ply, board.halfmove);
+                    let tt_score_node = score_from_tt(tt_entry.score, ply, node_halfmove);
                     // TT already says this node can't beat alpha.
                     if tt_score_node <= alpha {
                         reduction += clock_blend(info.root_depth, tp(&LMR_TTALPHA_CENTI), tp(&LMR_TTALPHA_SHALLOW_CENTI));
@@ -7582,7 +7595,7 @@ let singular_beta = tt_score_local - depth;
                     // TT-says-below-alpha term, applied to noisy moves
                     // too. Same tunables as the quiet block.
                     if tt_hit && tt_entry.flag != TT_FLAG_NONE {
-                        let tt_score_node = score_from_tt(tt_entry.score, ply, board.halfmove);
+                        let tt_score_node = score_from_tt(tt_entry.score, ply, node_halfmove);
                         if tt_score_node <= alpha {
                             reduction += clock_blend(info.root_depth, tp(&LMR_TTALPHA_CENTI), tp(&LMR_TTALPHA_SHALLOW_CENTI));
                         }

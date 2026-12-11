@@ -178,6 +178,21 @@ pub fn dispatch(num_workers: usize, main: &SearchInfo, board: &Board, max_depth:
     }
 }
 
+/// `ucinewgame`: clear each pooled worker's own move-ordering history. A
+/// worker keeps and ages its history across `go`s (see
+/// `refresh_helper_per_go`), so without this the previous game's ordering
+/// carried into the new game on every helper while main started clean.
+/// Called with no search running, so every worker is parked (Idle/Done).
+pub fn new_game() {
+    let guard = POOL.lock().unwrap();
+    if let Some(pool) = guard.as_ref() {
+        for w in &pool.workers {
+            let mut g = w.slot.data.lock().unwrap();
+            g.info.history.clear();
+        }
+    }
+}
+
 /// Wait for every dispatched worker to finish and return their vote tuples.
 /// Must be called after the main search has set the shared stop flag (workers
 /// exit their search loop on it). Returns an empty vec if there are no workers.
