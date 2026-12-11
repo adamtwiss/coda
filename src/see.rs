@@ -136,6 +136,16 @@ pub fn see_ge(board: &Board, mv: Move, threshold: i32) -> bool {
         // Find least valuable attacker
         let (att_pt, att_sq) = find_lva(board, stm_attackers, stm);
 
+        // The king may only recapture onto a square the opponent no longer
+        // attacks. Test against ALL remaining opponent attackers, pinned ones
+        // included: a pinned piece still gives check, so the pin filter that
+        // keeps it from recapturing must not also let our king walk into it.
+        // If the capture is illegal, this side has no legal recapture and the
+        // exchange ends here, exactly as if `stm_attackers` had been empty.
+        if att_pt == KING && (attackers & board.colors[flip_color(stm) as usize]) != 0 {
+            break;
+        }
+
         // Remove attacker from occ
         occ ^= 1u64 << att_sq;
 
@@ -165,17 +175,6 @@ pub fn see_ge(board: &Board, mv: Move, threshold: i32) -> bool {
         balance = -balance - 1 - see_value(att_pt);
 
         if balance >= 0 {
-            // King-illegality: if the just-made capture was by the king and
-            // the opponent still has attackers, the king moved into check —
-            // illegal. The king-side cannot actually make this capture, so
-            // the exchange ends with king-side losing. At this point
-            // `stm = flip_color(king_side)` (we already advanced it above);
-            // flip back so the final `board.side_to_move != stm` return
-            // correctly attributes the loss to king-side.
-            if att_pt == KING && (attackers & board.colors[stm as usize]) != 0 {
-                stm = flip_color(stm);
-                break;
-            }
             break;
         }
     }
@@ -279,6 +278,46 @@ mod see_tests {
                     val);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod see_king_pinned_defender_tests {
+    use super::*;
+    use crate::board::Board;
+
+    fn find(b: &Board, uci: &str) -> Move {
+        let moves = crate::movegen::generate_legal_moves(b);
+        (0..moves.len).map(|i| moves.get(i)).find(|&m| crate::types::move_to_uci(m) == uci).expect("move")
+    }
+
+    /// Rxd5: the black king's recapture is illegal because the white bishop on
+    /// c4 covers d5, even though that bishop is pinned against its own king.
+    /// The rook wins the pawn for free (+P), not loses the exchange.
+    #[test]
+    fn king_cannot_recapture_onto_square_covered_by_pinned_piece() {
+        crate::init();
+        let b = Board::from_fen("8/8/b3k3/3p4/2B5/8/8/3R1K2 w - - 0 1");
+        let mv = find(&b, "d1d5");
+        assert!(see_ge(&b, mv, 0));
+        assert_eq!(see_value_of(&b, mv), see_value(PAWN));
+    }
+
+    /// Same capture without the pin: the defender recaptures normally, the king
+    /// still cannot take, so the value is unchanged.
+    #[test]
+    fn king_recapture_same_without_pin() {
+        crate::init();
+        let b = Board::from_fen("8/8/4k3/3p4/2B5/8/8/3R1K2 w - - 0 1");
+        assert_eq!(see_value_of(&b, find(&b, "d1d5")), see_value(PAWN));
+    }
+
+    /// Undefended square: the king may recapture, so Rxd5 loses R for P.
+    #[test]
+    fn king_recaptures_undefended_square() {
+        crate::init();
+        let b = Board::from_fen("8/8/4k3/3p4/8/8/8/3R1K2 w - - 0 1");
+        assert_eq!(see_value_of(&b, find(&b, "d1d5")), see_value(PAWN) - see_value(ROOK));
     }
 }
 
