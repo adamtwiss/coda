@@ -441,7 +441,7 @@ const FT_SHIFT: i32 = 9; // pairwise product shift for v7 L1 input (consensus: 9
 const PW_SCALE: i32 = (QA * QA) >> FT_SHIFT; // max packed value after shift (127 for >>9)
 
 // File magic
-const NNUE_MAGIC: u32 = 0x4E4E5545; // "NNUE" in LE
+pub(crate) const NNUE_MAGIC: u32 = 0x4E4E5545; // "NNUE" in LE
 
 // King bucket tables: computed per-net from the layout field (see
 // compute_king_buckets below) and stored on NNUENet. Do NOT make these

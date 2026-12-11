@@ -227,83 +227,88 @@ pub fn move_to_san(board: &Board, mv: Move) -> String {
     let to = move_to(mv);
     let flags = move_flags(mv);
     let pt = board.piece_type_at(from);
-
-    // Castling
-    if flags == FLAG_CASTLE {
-        // Kingside castling always lands the king on the g-file, queenside on
-        // the c-file (Chess960 too, where `to > from` doesn't tell them apart).
-        return if file_of(to) == 6 { "O-O".to_string() } else { "O-O-O".to_string() };
+    if mv == NO_MOVE {
+        return "(none)".to_string();
     }
 
     let mut san = String::new();
 
-    // Piece letter (not for pawns)
-    if pt != PAWN {
-        san.push(match pt {
-            KNIGHT => 'N',
-            BISHOP => 'B',
-            ROOK => 'R',
-            QUEEN => 'Q',
-            KING => 'K',
-            _ => '?',
-        });
-    }
+    // Castling. Kingside always lands the king on the g-file, queenside on the
+    // c-file (Chess960 too, where `to > from` doesn't tell them apart). Falls
+    // through to the check/mate suffix below: a castle can give check.
+    if flags == FLAG_CASTLE {
+        san.push_str(if file_of(to) == 6 { "O-O" } else { "O-O-O" });
+    } else {
 
-    // Disambiguation: check if another piece of same type can go to the same square
-    if pt != PAWN && pt != KING {
-        let legal = generate_legal_moves(board);
-        let mut same_piece_to = false;
-        let mut same_file = false;
-        let mut same_rank = false;
-
-        for i in 0..legal.len {
-            let other = legal.get(i);
-            if other == mv { continue; }
-            let other_from = move_from(other);
-            let other_to = move_to(other);
-            if other_to != to { continue; }
-            if board.piece_type_at(other_from) != pt { continue; }
-
-            same_piece_to = true;
-            if file_of(other_from) == file_of(from) { same_file = true; }
-            if rank_of(other_from) == rank_of(from) { same_rank = true; }
+        // Piece letter (not for pawns)
+        if pt != PAWN {
+            san.push(match pt {
+                KNIGHT => 'N',
+                BISHOP => 'B',
+                ROOK => 'R',
+                QUEEN => 'Q',
+                KING => 'K',
+                _ => '?',
+            });
         }
 
-        if same_piece_to {
-            if !same_file {
-                san.push((b'a' + file_of(from)) as char);
-            } else if !same_rank {
-                san.push((b'1' + rank_of(from)) as char);
-            } else {
-                san.push((b'a' + file_of(from)) as char);
-                san.push((b'1' + rank_of(from)) as char);
+        // Disambiguation: check if another piece of same type can go to the same square
+        if pt != PAWN && pt != KING {
+            let legal = generate_legal_moves(board);
+            let mut same_piece_to = false;
+            let mut same_file = false;
+            let mut same_rank = false;
+
+            for i in 0..legal.len {
+                let other = legal.get(i);
+                if other == mv { continue; }
+                let other_from = move_from(other);
+                let other_to = move_to(other);
+                if other_to != to { continue; }
+                if board.piece_type_at(other_from) != pt { continue; }
+
+                same_piece_to = true;
+                if file_of(other_from) == file_of(from) { same_file = true; }
+                if rank_of(other_from) == rank_of(from) { same_rank = true; }
+            }
+
+            if same_piece_to {
+                if !same_file {
+                    san.push((b'a' + file_of(from)) as char);
+                } else if !same_rank {
+                    san.push((b'1' + rank_of(from)) as char);
+                } else {
+                    san.push((b'a' + file_of(from)) as char);
+                    san.push((b'1' + rank_of(from)) as char);
+                }
             }
         }
-    }
 
-    // Capture
-    let is_capture = board.piece_type_at(to) != NO_PIECE_TYPE || flags == FLAG_EN_PASSANT;
-    if is_capture {
-        if pt == PAWN {
-            san.push((b'a' + file_of(from)) as char);
+        // Capture
+        let is_capture = board.piece_type_at(to) != NO_PIECE_TYPE || flags == FLAG_EN_PASSANT;
+        if is_capture {
+            if pt == PAWN {
+                san.push((b'a' + file_of(from)) as char);
+            }
+            san.push('x');
         }
-        san.push('x');
-    }
 
-    // Destination square
-    san.push((b'a' + file_of(to)) as char);
-    san.push((b'1' + rank_of(to)) as char);
+        // Destination square
+        san.push((b'a' + file_of(to)) as char);
+        san.push((b'1' + rank_of(to)) as char);
 
-    // Promotion
-    if is_promotion(mv) {
-        san.push('=');
-        san.push(match promotion_piece_type(mv) {
-            KNIGHT => 'N',
-            BISHOP => 'B',
-            ROOK => 'R',
-            QUEEN => 'Q',
-            _ => '?',
-        });
+        // Promotion
+        if is_promotion(mv) {
+            san.push('=');
+            san.push(match promotion_piece_type(mv) {
+                KNIGHT => 'N',
+                BISHOP => 'B',
+                ROOK => 'R',
+                QUEEN => 'Q',
+                _ => '?',
+            });
+        }
+
     }
 
     // Check/checkmate suffix
@@ -462,9 +467,24 @@ fn mate_in_moves(score: i32) -> Option<i32> {
 ///   have several mating first moves while `bm` lists only one.
 /// - otherwise `bm`: the move played must be one of the best moves.
 /// - `am`: the move played must not be an avoid move (checked in both cases).
+/// Canonical SAN for comparison: no check/mate or annotation suffix, castling
+/// with letter O (EPD files often use zeros), promotions with '='.
+fn normalize_san(s: &str) -> String {
+    let t = s.trim().trim_end_matches(|c: char| matches!(c, '+' | '#' | '!' | '?'));
+    let t = t.replace('0', "O");
+    let b = t.as_bytes();
+    if b.len() >= 3 && !t.contains('=') && matches!(b[b.len() - 1], b'Q' | b'R' | b'B' | b'N')
+        && b[b.len() - 2].is_ascii_digit()
+    {
+        format!("{}={}", &t[..t.len() - 1], &t[t.len() - 1..])
+    } else {
+        t
+    }
+}
+
 fn grade(pos: &EpdPosition, best_san: &str, best_uci: &str, found_mate_in: Option<i32>) -> Result<(), String> {
-    let san_clean = best_san.trim_end_matches(|c: char| matches!(c, '+' | '#'));
-    let matches_move = |mv: &str| mv == san_clean || mv == best_uci;
+    let san_clean = normalize_san(best_san);
+    let matches_move = |mv: &str| normalize_san(mv) == san_clean || mv == best_uci;
 
     let mut reasons: Vec<String> = Vec::new();
     if let Some(n) = pos.direct_mate {
@@ -614,5 +634,31 @@ mod tests {
         // am applies alongside bm.
         p.avoid_moves = vec!["Rc8".to_string()];
         assert!(grade(&p, "Rc8+", "c1c8", None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod san_tests {
+    use super::*;
+
+    #[test]
+    fn castling_check_gets_suffix() {
+        crate::init();
+        // O-O puts the rook on f1, giving check to the king on f8.
+        let b = Board::from_fen("5k2/8/8/8/8/8/8/4K2R w K - 0 1");
+        let legal = generate_legal_moves(&b);
+        let castle = (0..legal.len).map(|i| legal.get(i))
+            .find(|&m| move_flags(m) == FLAG_CASTLE).unwrap();
+        assert_eq!(move_to_san(&b, castle), "O-O+");
+        assert_eq!(move_to_san(&b, NO_MOVE), "(none)");
+    }
+
+    #[test]
+    fn normalize_accepts_epd_variants() {
+        assert_eq!(normalize_san("0-0"), "O-O");
+        assert_eq!(normalize_san("0-0-0+"), "O-O-O");
+        assert_eq!(normalize_san("e8Q"), "e8=Q");
+        assert_eq!(normalize_san("e8=Q#"), "e8=Q");
+        assert_eq!(normalize_san("Qe8!"), "Qe8");
     }
 }

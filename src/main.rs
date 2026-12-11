@@ -753,9 +753,15 @@ fn main() {
                 let handles: Vec<_> = (0..threads).map(|i| {
                     let np = nnue_owned.clone();
                     let b = barrier.clone();
-                    std::thread::spawn(move || {
-                        search::bench_timed(depth, np.as_deref(), i == 0, Some(&b))
-                    })
+                    // Same 16 MB stack as datagen workers and the UCI search
+                    // thread: the default spawned-thread stack is too small for
+                    // a full-depth recursive search.
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn(move || {
+                            search::bench_timed(depth, np.as_deref(), i == 0, Some(&b))
+                        })
+                        .expect("failed to spawn bench thread")
                 }).collect();
                 let mut total_nodes = 0u64;
                 let mut elapsed = std::time::Duration::ZERO;
@@ -1034,9 +1040,15 @@ fn main() {
                 let stm = entry.pos.side_to_move();
                 if entry.pos.is_checked(stm) { in_check += 1; }
 
-                // Check if destination has a piece (capture)
+                // Capture: an occupied destination, except castling (binpack
+                // encodes it king-to-own-rook), plus en passant (empty
+                // destination).
+                use sfbinpack::chess::r#move::MoveType as BpMoveType;
                 let dest_piece = entry.pos.piece_at(entry.mv.to());
-                if dest_piece != sfbinpack::chess::piece::Piece::NONE {
+                if (dest_piece != sfbinpack::chess::piece::Piece::NONE
+                    && entry.mv.mtype() != BpMoveType::Castle)
+                    || entry.mv.mtype() == BpMoveType::EnPassant
+                {
                     is_capture += 1;
                 }
                 if entry.mv.mtype() == sfbinpack::chess::r#move::MoveType::Promotion {
@@ -1107,7 +1119,10 @@ fn main() {
                 }
                 prev_ply = ply;
             }
-            if cur > 0 { lens.push(cur); }
+            // At EOF the open chain is complete. When the loop stopped on the
+            // `-c` target instead, `cur` holds only the first entry of the next
+            // chain; counting it would add a fake singleton.
+            if cur > 0 && (lens.len() as u64) < target { lens.push(cur); }
             let n = lens.len().max(1);
             let total: u64 = lens.iter().map(|&x| x as u64).sum();
             let avg = total as f64 / n as f64;
@@ -1178,7 +1193,16 @@ fn main() {
             if data.len() < 9 {
                 eprintln!("Error: file too short to be a .nnue"); std::process::exit(1);
             }
+            let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
             let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+            // Only v6+ headers carry a flags byte at offset 8; in a v5 file
+            // that byte is already weight data, and patching it corrupts the
+            // net.
+            if magic != crate::nnue::NNUE_MAGIC || !(6..=11).contains(&version) {
+                eprintln!("Error: {} is not a v6-v11 .nnue (magic 0x{:08X}, version {}); \
+                    no flags byte to patch", input, magic, version);
+                std::process::exit(1);
+            }
             let flags = data[8];
             let extended_kb = flags & 128 != 0;
             let bit5 = flags & 32 != 0;
@@ -2621,6 +2645,14 @@ fn run_split_binpack(input: &str, output: &str, parts: usize) {
             break;
         }
         let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        // A block whose declared size runs past EOF is truncated: stop before
+        // it, so it lands in the "trailing bytes dropped" count instead of
+        // being copied into a part as a broken final block.
+        if off + 8 + size > total {
+            eprintln!("WARNING: block at offset {} declares {} bytes but the file ends at {} — truncated, dropped",
+                      off, size, total);
+            break;
+        }
         starts.push(off);
         off += 8 + size;
     }
@@ -2961,7 +2993,10 @@ fn run_eval_dist(input: &str, n: usize, nnue_path: &Option<String>, csv: &Option
         // QS leaves. (The .min-v2.v6 binpacks are already quiet-filtered at
         // creation; this is belt-and-suspenders for raw binpacks.)
         if quiet_only {
-            let is_capture = entry.pos.piece_at(entry.mv.to()) != sfbinpack::chess::piece::Piece::NONE
+            // Castling is encoded king-to-own-rook, so its destination is
+            // occupied without being a capture.
+            let is_capture = (entry.pos.piece_at(entry.mv.to()) != sfbinpack::chess::piece::Piece::NONE
+                && entry.mv.mtype() != sfbinpack::chess::r#move::MoveType::Castle)
                 || entry.mv.mtype() == sfbinpack::chess::r#move::MoveType::EnPassant;
             let is_promo = entry.mv.mtype() == sfbinpack::chess::r#move::MoveType::Promotion;
             if is_capture || is_promo { continue; }
