@@ -387,7 +387,7 @@ fn prefetch_acc_rows(add_rows: &[&[i16]], sub_rows: &[&[i16]], chunk_bytes: usiz
         let p = row.as_ptr() as *const i8;
         let mut off = 0;
         while off < chunk_bytes {
-            unsafe { _mm_prefetch(p.add(off), _MM_HINT_T0) };
+            unsafe { _mm_prefetch(p.wrapping_add(off), _MM_HINT_T0) };
             off += 64;
         }
     }
@@ -849,7 +849,7 @@ unsafe fn simd_acc_fused_threat_avx512(
                         let next = ($row as *const i8).add($bytes);
                         let mut l = 0;
                         while l < $bytes {
-                            _mm_prefetch(next.add(l), _MM_HINT_T0);
+                            _mm_prefetch(next.wrapping_add(l), _MM_HINT_T0);
                             l += 64;
                         }
                     }
@@ -945,7 +945,7 @@ unsafe fn simd_acc_fused_threat_avx2(
                 if pf {
                     let q = p.add(CHUNK) as *const i8;
                     let mut l = 0;
-                    while l < CHUNK * 2 { _mm_prefetch(q.add(l), _MM_HINT_T0); l += 64; }
+                    while l < CHUNK * 2 { _mm_prefetch(q.wrapping_add(l), _MM_HINT_T0); l += 64; }
                 }
                 for i in 0..nregs {
                     regs[i] = _mm256_add_epi16(regs[i], _mm256_loadu_si256(p.add(i * LANE) as *const __m256i));
@@ -956,7 +956,7 @@ unsafe fn simd_acc_fused_threat_avx2(
                 if pf {
                     let q = p.add(CHUNK) as *const i8;
                     let mut l = 0;
-                    while l < CHUNK * 2 { _mm_prefetch(q.add(l), _MM_HINT_T0); l += 64; }
+                    while l < CHUNK * 2 { _mm_prefetch(q.wrapping_add(l), _MM_HINT_T0); l += 64; }
                 }
                 for i in 0..nregs {
                     regs[i] = _mm256_sub_epi16(regs[i], _mm256_loadu_si256(p.add(i * LANE) as *const __m256i));
@@ -965,8 +965,8 @@ unsafe fn simd_acc_fused_threat_avx2(
             for &idx in t_adds {
                 let w = tw.add(idx * h + offset);
                 if pf {
-                    _mm_prefetch(w.add(CHUNK) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(w.add(CHUNK + 64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(w.wrapping_add(CHUNK) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(w.wrapping_add(CHUNK + 64) as *const i8, _MM_HINT_T0);
                 }
                 for i in 0..nregs {
                     let x = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(i * LANE) as *const __m128i));
@@ -976,8 +976,8 @@ unsafe fn simd_acc_fused_threat_avx2(
             for &idx in t_subs {
                 let w = tw.add(idx * h + offset);
                 if pf {
-                    _mm_prefetch(w.add(CHUNK) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(w.add(CHUNK + 64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(w.wrapping_add(CHUNK) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(w.wrapping_add(CHUNK + 64) as *const i8, _MM_HINT_T0);
                 }
                 for i in 0..nregs {
                     let x = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(i * LANE) as *const __m128i));
@@ -3041,7 +3041,9 @@ pub static ISA_MAX_OVERRIDE: std::sync::atomic::AtomicU8 =
 fn detect_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        isa_max() >= 1 && is_x86_feature_detected!("avx2")
+        // The AVX2 tier's float kernels are compiled with `avx2,fma`, so
+        // both must be present (a VM can expose AVX2 with FMA masked).
+        isa_max() >= 1 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -3197,6 +3199,13 @@ pub enum L1Kernel {
     /// which never consult this enum).
     Scalar,
 }
+
+/// Zero bytes appended to the column-major L1 table. The dense kernels load
+/// whole registers per input chunk (32 bytes = 8 neurons on AVX2, 64 on
+/// AVX-512), so for an L1 width that is not a multiple of the register width
+/// the last chunk's load runs past the table. The extra lanes never reach an
+/// output, but the read itself must stay inside the allocation.
+const SPARSE_L1_TAIL_PAD: usize = 64;
 
 /// Mirror of the historical dispatch priority in
 /// `forward_with_l1_pairwise_inner`. Bucketed-hidden nets use the
@@ -3632,6 +3641,19 @@ impl NNUENet {
             _ => return Err(format!("unsupported NNUE version: {}", version)),
         };
 
+        // Every accumulator and activation kernel walks the hidden layer in
+        // whole SIMD registers (up to 32 i16 lanes) with no scalar tail, and
+        // the pairwise split halves it. A header width of 0 or one that is not
+        // a multiple of 32 is a corrupt or foreign file, not a net we can run.
+        if hidden_size == 0 || !hidden_size.is_multiple_of(32) {
+            return Err(format!(
+                "NNUE hidden_size {} is not a positive multiple of 32", hidden_size
+            ));
+        }
+        if num_king_buckets == 0 {
+            return Err("NNUE header declares zero king buckets".to_string());
+        }
+
         // The pairwise SIMD pack writes pw = hidden_size/2 bytes into a fixed
         // PW_BUF (1024) stack buffer. A net header claiming hidden_size > 2048
         // would overflow it — an out-of-bounds write in release. Reject such a
@@ -3844,9 +3866,12 @@ impl NNUENet {
                         all.extend_from_slice(&crate::sparse_l1::transpose_weights_for_sparse_range(
                             &l1_weights_8t, total_input, bl1, b * l1_size, l1_size));
                     }
+                    all.extend_from_slice(&[0i8; SPARSE_L1_TAIL_PAD]);
                     (all.into(), section)
                 } else {
-                    (crate::sparse_l1::transpose_weights_for_sparse(&l1_weights_8t, total_input, bl1).into(), 0)
+                    let mut t = crate::sparse_l1::transpose_weights_for_sparse(&l1_weights_8t, total_input, bl1);
+                    t.extend_from_slice(&[0i8; SPARSE_L1_TAIL_PAD]);
+                    (t.into(), 0)
                 }
             } else {
                 (AlignedVec::zeros(0), 0)
@@ -3938,7 +3963,7 @@ impl NNUENet {
                         &l1_weights_sparse[lo..lo + sparse_bucket_stride], l1_size)
                 })
             } else {
-                crate::sparse_l1::x2_fusion_safe(&l1_weights_sparse, l1_size)
+                crate::sparse_l1::x2_fusion_safe(&l1_weights_sparse[..l1_weights_sparse.len() - SPARSE_L1_TAIL_PAD], l1_size)
             };
         // Widths for which a fused AVX2 kernel exists. Before the L1=16 kernel
         // this reporting was gated on `l1_size == 32`, so it went silent exactly

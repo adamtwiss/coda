@@ -2389,10 +2389,10 @@ unsafe fn apply_deltas_avx2(
                 let aw = w_ptr.add(adds[ai] * hidden_size + offset);
                 let sw = w_ptr.add(subs[si] * hidden_size + offset);
                 if pf {
-                    _mm_prefetch(aw.add(CHUNK) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(aw.add(CHUNK + 64) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(sw.add(CHUNK) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(sw.add(CHUNK + 64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(aw.wrapping_add(CHUNK) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(aw.wrapping_add(CHUNK + 64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(sw.wrapping_add(CHUNK) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(sw.wrapping_add(CHUNK + 64) as *const i8, _MM_HINT_T0);
                 }
                 for i in 0..nregs {
                     let add_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(aw.add(i * 16) as *const __m128i));
@@ -2405,8 +2405,8 @@ unsafe fn apply_deltas_avx2(
             while ai < adds.len() {
                 let aw = w_ptr.add(adds[ai] * hidden_size + offset);
                 if pf {
-                    _mm_prefetch(aw.add(CHUNK) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(aw.add(CHUNK + 64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(aw.wrapping_add(CHUNK) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(aw.wrapping_add(CHUNK + 64) as *const i8, _MM_HINT_T0);
                 }
                 for i in 0..nregs {
                     let add_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(aw.add(i * 16) as *const __m128i));
@@ -2417,8 +2417,8 @@ unsafe fn apply_deltas_avx2(
             while si < subs.len() {
                 let sw = w_ptr.add(subs[si] * hidden_size + offset);
                 if pf {
-                    _mm_prefetch(sw.add(CHUNK) as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(sw.add(CHUNK + 64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(sw.wrapping_add(CHUNK) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(sw.wrapping_add(CHUNK + 64) as *const i8, _MM_HINT_T0);
                 }
                 for i in 0..nregs {
                     let sub_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(sw.add(i * 16) as *const __m128i));
@@ -2515,7 +2515,7 @@ unsafe fn apply_deltas_avx512(
                     if pf {
                         let mut l = 0;
                         while l < CHUNK {
-                            _mm_prefetch($row.add(CHUNK + l) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch($row.wrapping_add(CHUNK + l) as *const i8, _MM_HINT_T0);
                             l += 64;
                         }
                     }
@@ -2595,7 +2595,10 @@ pub fn add_weight_rows(
             }
             return;
         }
-        if tier >= 1 {
+        // The AVX2 kernel's tail rounds up to whole 16-lane registers, so it
+        // would read and write past the row for a width that is not a
+        // multiple of 16; such a width takes the scalar path.
+        if tier >= 1 && hidden_size.is_multiple_of(16) {
             unsafe {
                 add_weight_rows_avx2(dst, threat_weights, hidden_size, indices);
             }
@@ -2653,7 +2656,7 @@ unsafe fn add_weight_rows_avx2(
                 let aw = w_ptr.add(idx * hidden_size + offset);
                 // Prefetch next feature's weight row
                 if fi + 1 < indices.len() {
-                    _mm_prefetch(w_ptr.add(indices[fi + 1] * hidden_size + offset) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(w_ptr.wrapping_add(indices[fi + 1] * hidden_size + offset) as *const i8, _MM_HINT_T0);
                 }
                 for i in 0..nregs {
                     let add_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(aw.add(i * 16) as *const __m128i));

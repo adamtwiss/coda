@@ -66,6 +66,19 @@ fn pack_data(best_move: Move, flag: u8, static_eval: i32, score: i32, depth: i32
     mv | f | pv | se | sc | d | g
 }
 
+/// The part of a data word the XOR key covers: the low 32 bits (move,
+/// bound, tt_pv, static eval) plus the 16-bit score. A key/data pair from
+/// two different writes then only verifies if those fields agree too.
+/// Before, only the low 32 bits were covered, so a torn read could pair a
+/// valid key with another position's score whenever the two entries had the
+/// same move, bound and eval. Depth and generation stay outside the key on
+/// purpose: `store` and `decay_slot` lower depth in place with a CAS on the
+/// data word alone, which relies on the key still matching afterwards.
+#[inline(always)]
+fn key_bits(data: u64) -> u32 {
+    (data as u32) ^ ((data >> 32) as u16 as u32)
+}
+
 #[inline(always)]
 fn unpack_move(data: u64) -> Move {
     (data & 0xFFFF) as Move
@@ -108,7 +121,7 @@ fn unpack_generation(data: u64) -> u8 {
 #[repr(C, align(64))]
 struct TTBucket {
     data: [AtomicU64; BUCKET_SIZE],  // 40 bytes — packed entry data
-    keys: [AtomicU32; BUCKET_SIZE],  // 20 bytes — upper32(hash) XOR lower32(data)
+    keys: [AtomicU32; BUCKET_SIZE],  // 20 bytes — upper32(hash) XOR key_bits(data)
     _pad: [u8; 4],                   // 4 bytes padding to 64
 }
 
@@ -474,7 +487,7 @@ impl TT {
             let stored_key = bucket.keys[i].load(Ordering::Acquire);
             let data = bucket.data[i].load(Ordering::Acquire);
             datas[i] = data;
-            let ok = (stored_key ^ (data as u32) == key_upper) & (unpack_flag(data) != TT_FLAG_NONE);
+            let ok = (stored_key ^ key_bits(data) == key_upper) & (unpack_flag(data) != TT_FLAG_NONE);
             hit = if ok { i } else { hit };
         }
         if hit == BUCKET_SIZE {
@@ -508,7 +521,7 @@ impl TT {
         let key_upper = (hash >> 32) as u32;
 
         let new_data = pack_data(best_move, flag, static_eval, score, depth, gen, is_pv);
-        let new_key = key_upper ^ (new_data as u32);
+        let new_key = key_upper ^ key_bits(new_data);
 
         // Scan all 5 slots: key match, empty, or worst-scoring
         // Branch-free slot scan (one cache line). `special` is the LOWEST
@@ -526,7 +539,7 @@ impl TT {
             let slot_key = bucket.keys[i].load(Ordering::Acquire);
             let slot_data = bucket.data[i].load(Ordering::Acquire);
             datas[i] = slot_data;
-            let recovered_upper = slot_key ^ (slot_data as u32);
+            let recovered_upper = slot_key ^ key_bits(slot_data);
             let is_special = (unpack_flag(slot_data) == TT_FLAG_NONE) | (recovered_upper == key_upper);
             special = if is_special & (special == BUCKET_SIZE) { i } else { special };
             let age = gen.wrapping_sub(unpack_generation(slot_data)) as i32;
@@ -554,7 +567,7 @@ impl TT {
                     best_move
                 };
                 let stored_data = pack_data(effective_move, flag, static_eval, score, depth, gen, is_pv);
-                let stored_key = key_upper ^ (stored_data as u32);
+                let stored_key = key_upper ^ key_bits(stored_data);
                 bucket.data[special].store(stored_data, Ordering::Release);
                 bucket.keys[special].store(stored_key, Ordering::Release);
             } else if depth > 0 && bounds_contradict(unpack_flag(slot_data), unpack_score(slot_data), flag, score) {
@@ -565,8 +578,8 @@ impl TT {
                 // lets a fresh result replace it. Depth > 0 restricts the
                 // evidence to main-search results: QS (-1) and eval-only stubs
                 // (-2, score -INFINITY) are not searches at a comparable
-                // horizon. Depth sits in bits 48-55, outside the low 32 bits
-                // the key is XORed with, so the key stays valid; a CAS keeps
+                // horizon. Depth sits in bits 48-55, outside the bits the key
+                // covers (`key_bits`), so the key stays valid; a CAS keeps
                 // a concurrent writer's entry from being clobbered.
                 let decay = crate::search::TT_CONTRA_DECAY.load(Ordering::Relaxed);
                 if decay > 0 {
@@ -599,9 +612,9 @@ impl TT {
     /// data word the caller read). A compare-exchange, so a concurrent store
     /// that replaced the slot in the meantime wins and the decay is dropped.
     ///
-    /// XOR key: the key covers the LOW 32 bits of the data word and depth
-    /// lives in the high half, so the key computed for `seen` is still the
-    /// key for the decayed word. It is recomputed and compared anyway, so a
+    /// XOR key: the key covers the low 32 bits and the score (`key_bits`);
+    /// depth is outside it, so the key computed for `seen` is still the key
+    /// for the decayed word. It is recomputed and compared anyway, so a
     /// future layout change that moves depth into the keyed half rewrites the
     /// key instead of silently invalidating the entry. Release on the data
     /// write pairs with the Acquire loads in `probe`, as in `store`.
@@ -614,8 +627,8 @@ impl TT {
         {
             return false;
         }
-        let new_key = key_upper ^ (decayed as u32);
-        if new_key != key_upper ^ (seen as u32) {
+        let new_key = key_upper ^ key_bits(decayed);
+        if new_key != key_upper ^ key_bits(seen) {
             bucket.keys[i].store(new_key, Ordering::Release);
         }
         true
@@ -635,7 +648,7 @@ impl TT {
         for i in 0..BUCKET_SIZE {
             let slot_key = bucket.keys[i].load(Ordering::Acquire);
             let data = bucket.data[i].load(Ordering::Acquire);
-            if slot_key ^ (data as u32) == key_upper
+            if slot_key ^ key_bits(data) == key_upper
                 && unpack_flag(data) == seen_flag
                 && unpack_depth(data) == seen_depth
             {
@@ -1030,6 +1043,22 @@ mod tests {
         tt.store(hs, TT_DEEP_ENTRY_DEPTH - 1, mate, TT_FLAG_LOWER, 0x13, 0, false);
         tt.store(hs, 0, 0, TT_FLAG_UPPER, 0x20, 0, false);
         assert_eq!(tt.probe(hs).depth, TT_DEEP_ENTRY_DEPTH - 1);
+    }
+
+    /// A key paired with a data word from a different write must not verify
+    /// when the two differ only in score (simulates a torn key/data read).
+    #[test]
+    fn tt_key_covers_score() {
+        let tt = TT::new(4);
+        let h: u64 = 0x7u64 | (0x1234_5678u64 << 32);
+        tt.store(h, 5, 42, TT_FLAG_EXACT, 0x100, 0, false);
+        let idx = tt.bucket_index(h);
+        let b = &tt.buckets[idx];
+        let slot = (0..BUCKET_SIZE).find(|&i| b.data[i].load(Ordering::Relaxed) != 0).unwrap();
+        let d = b.data[slot].load(Ordering::Relaxed);
+        let other_score = (d & !(0xFFFFu64 << 32)) | ((-900i16 as u16 as u64) << 32);
+        b.data[slot].store(other_score, Ordering::Relaxed);
+        assert!(!tt.probe(h).hit, "torn read with a foreign score verified");
     }
 
     /// XOR-key verification: a probe with a DIFFERENT hash that happens
