@@ -8626,7 +8626,17 @@ fn quiescence_with_depth(
 
     // Use main MovePicker in quiescence mode.
     // This partitions captures into good (SEE>=0) and bad, and uses staged ordering.
-    let mut picker = MovePicker::new_quiescence(tt_move, &info.history, &info.cont, qs_checkers, qs_pinned);
+    // Out of check, quiescence searches noisy moves only (captures and
+    // promotions; evasions have their own picker above). A quiet TT move,
+    // castling included, would be searched here first, skip delta pruning
+    // (no victim) and use up one of the QS_MAX_CAPTURES slots, so it is
+    // dropped and the picker starts at the captures.
+    let qs_tt_move = if tt_move != NO_MOVE && !board.is_capture(tt_move) && !is_promotion(tt_move) {
+        NO_MOVE
+    } else {
+        tt_move
+    };
+    let mut picker = MovePicker::new_quiescence(qs_tt_move, &info.history, &info.cont, qs_checkers, qs_pinned);
     let mut best_move = NO_MOVE;
     let mut qs_move_count = 0i32;
     let qs_max_caps = tp(&QS_MAX_CAPTURES);
