@@ -791,6 +791,18 @@ fn main() {
             let mut acc = NNUEAccumulator::new(net.hidden_size);
             let mut tstack = ThreatStack::new(net.hidden_size);
             tstack.active = net.has_threats;
+            // evaluate_nnue reads the threat half from `tstack` as-is; it never
+            // computes it. Every mode therefore has to bring the stack up to
+            // date for the board it evaluates, the way search does before its
+            // own evaluate_nnue call (otherwise threat nets are timed, and
+            // their mean_eval reported, with the previous position's threats).
+            let threats_from_scratch = |ts: &mut ThreatStack, board: &Board| {
+                if ts.active {
+                    ts.invalidate();
+                    ts.ensure_computed(&net.threat_weights, net.num_threat_features,
+                                       net.num_pawn_pair_features, board);
+                }
+            };
 
             let bench_positions: Vec<String> = if epd.is_empty() {
                 // Same positions as `coda bench` (49-position list, see search::BENCH_POSITIONS).
@@ -814,6 +826,7 @@ fn main() {
             for fen in positions_slice {
                 let board = Board::from_fen(fen);
                 acc.force_recompute(&net, &board);
+                threats_from_scratch(&mut tstack, &board);
                 let _ = evaluate_nnue(&board, &net, &mut acc, &tstack);
             }
 
@@ -837,6 +850,7 @@ fn main() {
                         // `force_recompute`. Real production first-touch cost is
                         // measured by `--mode refresh` below.
                         acc.force_recompute(&net, &board);
+                        threats_from_scratch(&mut tstack, &board);
                         let s = evaluate_nnue(&board, &net, &mut acc, &tstack);
                         sum = sum.wrapping_add(s as i64);
                         count += 1;
@@ -852,9 +866,7 @@ fn main() {
                         // (SIMD). Mirrors what happens on a king-bucket cross
                         // in real search when Finny has no cached state.
                         acc.invalidate_for_bench();
-                        if tstack.active {
-                            tstack.invalidate();
-                        }
+                        threats_from_scratch(&mut tstack, &board);
                         acc.materialize(&net, &board);
                         let s = evaluate_nnue(&board, &net, &mut acc, &tstack);
                         sum = sum.wrapping_add(s as i64);
@@ -867,10 +879,11 @@ fn main() {
                 use crate::types::move_from;
                 for fen in positions_slice {
                     let mut board = Board::from_fen(fen);
+                    // Threat deltas come from make_move, as in search.
+                    board.generate_threat_deltas = tstack.active;
+                    board.generate_pawn_pair_deltas = tstack.active && net.num_pawn_pair_features > 0;
                     acc.force_recompute(&net, &board);
-                    if tstack.active {
-                        tstack.ensure_computed(&net.threat_weights, net.num_threat_features, net.num_pawn_pair_features, &board);
-                    }
+                    threats_from_scratch(&mut tstack, &board);
                     let legal = generate_legal_moves(&board);
                     if legal.len == 0 { continue; }
                     // Pick the first legal quiet we can make/unmake cleanly.
@@ -880,12 +893,23 @@ fn main() {
                         let moved_pt = board.piece_type_at(move_from(mv));
                         let captured_pt = board.captured_piece_type(mv);
                         let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt, &board.castle_rooks, &net);
-                        if !board.make_move(mv) { break; }
                         acc.push(dirty);
+                        if tstack.active { tstack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
+                        if !board.make_move(mv) {
+                            acc.pop();
+                            if tstack.active { tstack.pop(); }
+                            break;
+                        }
+                        if tstack.active {
+                            tstack.absorb_deltas(&board);
+                            tstack.ensure_computed(&net.threat_weights, net.num_threat_features,
+                                                   net.num_pawn_pair_features, &board);
+                        }
                         let s = evaluate_nnue(&board, &net, &mut acc, &tstack);
                         sum = sum.wrapping_add(s as i64);
                         board.unmake_move();
                         acc.pop();
+                        if tstack.active { tstack.pop(); }
                         count += 1;
                     }
                 }

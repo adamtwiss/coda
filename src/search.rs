@@ -1260,7 +1260,8 @@ impl Default for SearchLimits {
 impl SearchLimits {
     pub fn new() -> Self {
         SearchLimits {
-            depth: 100,
+            // No explicit depth: iterate to the engine's own ceiling.
+            depth: ROOT_DEPTH_MAX,
             fixed_depth: false,
             movetime: 0,
             wtime: 0,
@@ -1878,7 +1879,7 @@ impl SearchInfo {
             external_stop: std::sync::Arc::new(AtomicBool::new(false)),
             start_time: Instant::now(),
             time_limit: 0,
-            max_depth: 100,
+            max_depth: ROOT_DEPTH_MAX,
             max_nodes: 0,
             move_overhead: 100,
             tm_prev_best: NO_MOVE,

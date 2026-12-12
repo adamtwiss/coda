@@ -126,9 +126,13 @@ pub struct AlignedVec<T> {
     len: usize,
     cap: usize,
     align: usize,
-    /// True when backed by a direct anonymous mmap (hugepage path) —
-    /// Drop must munmap instead of dealloc.
-    mmapped: bool,
+    /// Length of the direct anonymous mmap backing this buffer (hugepage
+    /// paths), exactly as it must be passed to munmap; 0 for heap or shared
+    /// storage. A hugetlb mapping can only be unmapped in whole huge pages,
+    /// so the length is recorded at map time rather than re-derived from
+    /// `cap` (an unaligned length makes munmap fail with EINVAL and leaks
+    /// the pinned pages).
+    mmap_len: usize,
     /// Set when the data lives in a read-only mapping shared with other Coda
     /// processes (see `shared_weights`). The region owns that memory.
     shared: Option<crate::shared_weights::SharedRegion>,
@@ -142,11 +146,11 @@ impl<T: Default + Copy> AlignedVec<T> {
 
     fn zeros_aligned(n: usize, align: usize) -> Self {
         use std::alloc::{alloc_zeroed, Layout};
-        if n == 0 { return Self { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, cap: n, align, mmapped: false, shared: None }; }
+        if n == 0 { return Self { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, cap: n, align, mmap_len: 0, shared: None }; }
         let layout = Layout::from_size_align(n * std::mem::size_of::<T>(), align).unwrap();
         let ptr = unsafe { alloc_zeroed(layout) } as *mut T;
         if ptr.is_null() { std::alloc::handle_alloc_error(layout); }
-        Self { ptr, len: n, cap: n, align, mmapped: false, shared: None }
+        Self { ptr, len: n, cap: n, align, mmap_len: 0, shared: None }
     }
 
     pub fn zeros(n: usize) -> Self {
@@ -201,15 +205,13 @@ impl<T: Default + Copy> AlignedVec<T> {
                     0,
                 );
                 if raw != libc::MAP_FAILED {
-                    // Drop munmaps `cap * size_of::<T>()`; the kernel rounds
-                    // the length up to the VMA's page size (2 MiB here), so
-                    // the full mapping is released.
+                    // Drop must unmap the whole huge-page-rounded length.
                     return Self {
                         ptr: raw as *mut T,
                         len: n,
                         cap: n,
                         align: Self::HUGE_PAGE,
-                        mmapped: true,
+                        mmap_len: htlb_size,
                         shared: None,
                     };
                 }
@@ -247,7 +249,7 @@ impl<T: Default + Copy> AlignedVec<T> {
                     len: n,
                     cap: n,
                     align: Self::HUGE_PAGE,
-                    mmapped: true,
+                    mmap_len: data_end - aligned,
                     shared: None,
                 };
             }
@@ -284,7 +286,7 @@ impl<T: Default + Copy> AlignedVec<T> {
             len: self.len,
             cap: self.len,
             align: 64,
-            mmapped: false,
+            mmap_len: 0,
             shared: Some(region),
         };
         // Dropping the old value frees the private copy.
@@ -337,15 +339,10 @@ impl<T> Drop for AlignedVec<T> {
     fn drop(&mut self) {
         // A shared region frees itself when the `shared` field drops.
         if self.cap == 0 || self.shared.is_some() { return; }
-        if self.mmapped {
+        if self.mmap_len > 0 {
             #[cfg(target_os = "linux")]
             unsafe {
-                // munmap rounds the length up to the page boundary, which
-                // matches the tail-trim in hugepage_zeros.
-                libc::munmap(
-                    self.ptr as *mut libc::c_void,
-                    self.cap * std::mem::size_of::<T>(),
-                );
+                libc::munmap(self.ptr as *mut libc::c_void, self.mmap_len);
             }
             return;
         }
@@ -9098,35 +9095,15 @@ mod tests {
 
         crate::init();
 
-        // Try to load a net — skip if none available
-        let net_path = if let Ok(override_path) = std::env::var("CODA_TEST_NET") {
-            if !std::path::Path::new(&override_path).exists() {
-                eprintln!("Skipping SIMD consistency test: CODA_TEST_NET path missing: {}", override_path);
-                return;
-            }
-            Box::leak(override_path.into_boxed_str()) as &'static str
-        } else if std::path::Path::new("net.nnue").exists() {
-            "net.nnue"
-        } else {
-            // Try the named production net
-            let entries = std::fs::read_dir(".").ok();
-            let found = entries.and_then(|e| {
-                e.filter_map(|f| f.ok())
-                    .find(|f| {
-                        let name = f.file_name().to_string_lossy().to_string();
-                        name.starts_with("net-v") && name.ends_with(".nnue")
-                    })
-                    .map(|f| f.path().to_string_lossy().to_string())
-            });
-            if found.is_none() {
-                eprintln!("Skipping SIMD consistency test: no .nnue file found");
-                return;
-            }
-            // Leak the string to get a 'static lifetime (test only)
-            Box::leak(found.unwrap().into_boxed_str())
+        // CODA_TEST_NET, else the production net named by net.txt. The old
+        // lookup only knew `net.nnue` / `net-v*.nnue`, so under hash naming
+        // it found nothing and the test passed without running.
+        let net_path = match crate::search::test_net_path() {
+            Some(p) => p,
+            None => { eprintln!("Skipping SIMD consistency test: no NNUE net found"); return; }
         };
 
-        let net = match NNUENet::load(net_path) {
+        let mut net = match NNUENet::load(&net_path) {
             Ok(n) => n,
             Err(e) => {
                 eprintln!("Skipping SIMD consistency test: {}", e);
@@ -9142,6 +9119,25 @@ mod tests {
             "rnbqkbnr/pppppppp/8/8/8/8/1PPPPPPP/RNBQKBNR w KQkq - 0 1",
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
         ];
+
+        // The L1 matmul kernel is chosen once at load and cached in
+        // `l1_kernel`; toggling the has_* flags alone does not change it. Each
+        // comparison below therefore swaps the kernel explicitly: VNNI kernels
+        // to their non-VNNI counterpart, and everything to Scalar for the
+        // scalar pass.
+        fn non_vnni(k: L1Kernel) -> L1Kernel {
+            match k {
+                #[cfg(target_arch = "x86_64")]
+                L1Kernel::DenseAvx512Vnni | L1Kernel::DenseAvxVnni => L1Kernel::DenseAvx2,
+                #[cfg(target_arch = "x86_64")]
+                L1Kernel::DenseAvx512VnniL1_32 | L1Kernel::DenseAvxVnniL1_32 => L1Kernel::DenseAvx2L1_32,
+                #[cfg(target_arch = "x86_64")]
+                L1Kernel::RowMajorAvx512Vnni => L1Kernel::RowMajorAvx512,
+                other => other,
+            }
+        }
+        let saved_kernel = net.l1_kernel;
+        eprintln!("  L1 kernel under test: {:?} (non-VNNI counterpart {:?})", saved_kernel, non_vnni(saved_kernel));
 
         let h = net.hidden_size;
         let mut max_diff = 0i32;
@@ -9164,23 +9160,18 @@ mod tests {
             let saved_avx512_vnni = net.has_avx512_vnni;
             let saved_avx_vnni = net.has_avx_vnni;
 
-            // SAFETY: single-threaded test, no concurrent reads.
-            let net_ptr = &net as *const NNUENet as *mut NNUENet;
-
             // If VNNI is available, cross-check VNNI vs non-VNNI AVX-512
             // as well — exposes any bug in the VPDPBUSD kernels even if
             // the scalar fallback happens to be disabled at this tier.
             let mut vnni_result = simd_result;
             if saved_avx512_vnni || saved_avx_vnni {
-                unsafe {
-                    (*net_ptr).has_avx512_vnni = false;
-                    (*net_ptr).has_avx_vnni = false;
-                }
+                net.has_avx512_vnni = false;
+                net.has_avx_vnni = false;
+                net.l1_kernel = non_vnni(saved_kernel);
                 let non_vnni = net.forward(&acc, board.side_to_move, piece_count);
-                unsafe {
-                    (*net_ptr).has_avx512_vnni = saved_avx512_vnni;
-                    (*net_ptr).has_avx_vnni = saved_avx_vnni;
-                }
+                net.has_avx512_vnni = saved_avx512_vnni;
+                net.has_avx_vnni = saved_avx_vnni;
+                net.l1_kernel = saved_kernel;
                 let vnni_diff = (simd_result - non_vnni).abs();
                 eprintln!("  {}: VNNI={} non-VNNI={} vnni_diff={}",
                     fen, simd_result, non_vnni, vnni_diff);
@@ -9193,24 +9184,22 @@ mod tests {
             let _ = vnni_result;
 
             // Now disable all SIMD to exercise the scalar fallback.
-            unsafe {
-                (*net_ptr).has_avx2 = false;
-                (*net_ptr).has_neon = false;
-                (*net_ptr).has_avx512 = false;
-                (*net_ptr).has_avx512_vnni = false;
-                (*net_ptr).has_avx_vnni = false;
-            }
+            net.has_avx2 = false;
+            net.has_neon = false;
+            net.has_avx512 = false;
+            net.has_avx512_vnni = false;
+            net.has_avx_vnni = false;
+            net.l1_kernel = L1Kernel::Scalar;
 
             let scalar_result = net.forward(&acc, board.side_to_move, piece_count);
 
-            // Restore SIMD flags
-            unsafe {
-                (*net_ptr).has_avx2 = saved_avx2;
-                (*net_ptr).has_neon = saved_neon;
-                (*net_ptr).has_avx512 = saved_avx512;
-                (*net_ptr).has_avx512_vnni = saved_avx512_vnni;
-                (*net_ptr).has_avx_vnni = saved_avx_vnni;
-            }
+            // Restore SIMD flags and kernel
+            net.has_avx2 = saved_avx2;
+            net.has_neon = saved_neon;
+            net.has_avx512 = saved_avx512;
+            net.has_avx512_vnni = saved_avx512_vnni;
+            net.has_avx_vnni = saved_avx_vnni;
+            net.l1_kernel = saved_kernel;
 
             let diff = (simd_result - scalar_result).abs();
             eprintln!("  {}: SIMD={} scalar={} diff={} {}",
@@ -9222,7 +9211,6 @@ mod tests {
 
         // Phase 2: Test accumulator recompute SIMD vs scalar consistency
         // force_recompute with SIMD vs scalar should produce identical accumulators
-        let net_ptr = &net as *const NNUENet as *mut NNUENet;
         let saved_avx2 = net.has_avx2;
         let saved_neon = net.has_neon;
         let saved_avx512 = net.has_avx512;
@@ -9233,33 +9221,27 @@ mod tests {
             let board = Board::from_fen(fen);
 
             // Recompute with SIMD
-            unsafe {
-                (*net_ptr).has_avx2 = saved_avx2;
-                (*net_ptr).has_neon = saved_neon;
-                (*net_ptr).has_avx512 = saved_avx512;
-                (*net_ptr).has_avx512_vnni = saved_avx512_vnni;
-                (*net_ptr).has_avx_vnni = saved_avx_vnni;
-            }
+            net.has_avx2 = saved_avx2;
+            net.has_neon = saved_neon;
+            net.has_avx512 = saved_avx512;
+            net.has_avx512_vnni = saved_avx512_vnni;
+            net.has_avx_vnni = saved_avx_vnni;
             let mut acc_simd = NNUEAccumulator::new(h);
             acc_simd.force_recompute(&net, &board);
 
             // Recompute with scalar
-            unsafe {
-                (*net_ptr).has_avx2 = false;
-                (*net_ptr).has_neon = false;
-                (*net_ptr).has_avx512 = false;
-                (*net_ptr).has_avx512_vnni = false;
-                (*net_ptr).has_avx_vnni = false;
-            }
+            net.has_avx2 = false;
+            net.has_neon = false;
+            net.has_avx512 = false;
+            net.has_avx512_vnni = false;
+            net.has_avx_vnni = false;
             let mut acc_scalar = NNUEAccumulator::new(h);
             acc_scalar.force_recompute(&net, &board);
-            unsafe {
-                (*net_ptr).has_avx2 = saved_avx2;
-                (*net_ptr).has_neon = saved_neon;
-                (*net_ptr).has_avx512 = saved_avx512;
-                (*net_ptr).has_avx512_vnni = saved_avx512_vnni;
-                (*net_ptr).has_avx_vnni = saved_avx_vnni;
-            }
+            net.has_avx2 = saved_avx2;
+            net.has_neon = saved_neon;
+            net.has_avx512 = saved_avx512;
+            net.has_avx512_vnni = saved_avx512_vnni;
+            net.has_avx_vnni = saved_avx_vnni;
 
             // Compare all accumulator values
             let mut pos_diff = 0i16;
@@ -9628,19 +9610,11 @@ mod tests {
 
         crate::init();
 
-        let net_path = std::env::var("CODA_TEST_NET").ok()
-            .filter(|p| std::path::Path::new(p).exists())
-            .or_else(|| {
-                ["nets/net-v9-768th16x32-w15-e200s200-xray-fixed.nnue",
-                 "nets/net-v9-768th16x32-w0-e400s400-noxray.nnue",
-                 "net.nnue"]
-                    .iter()
-                    .find(|p| std::path::Path::new(p).exists())
-                    .map(|p| p.to_string())
-            });
-        let net_path = match net_path {
+        // CODA_TEST_NET, else the production net named by net.txt (the old
+        // hard-coded retired-net names made this skip on a clean checkout).
+        let net_path = match crate::search::test_net_path() {
             Some(p) => p,
-            None => { eprintln!("Skipping PSQ fuzzer: no net available"); return; }
+            None => { eprintln!("Skipping PSQ accumulator fuzz: no net"); return; }
         };
         let net = match NNUENet::load(&net_path) {
             Ok(n) => n,
@@ -9979,39 +9953,47 @@ mod tests {
             Err(e) => { eprintln!("Skipping Finny test: {}", e); return; }
         };
 
-        // Play a sequence of moves and compare incremental vs recompute at each step
-        let moves_sequence = [
-            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
-            "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
-            "rnbqkbnr/pppp1ppp/4p3/8/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2",
-            "rnbqkb1r/pppp1ppp/4pn2/8/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
-            "rnbqkb1r/pppp1ppp/4pn2/8/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3",
+        // Play a real game line incrementally (push the move's dirty pieces,
+        // then materialize) and compare against a from-scratch recompute after
+        // every move. The line includes captures, castling on both sides and
+        // king moves that change bucket, so the Finny cache, the incremental
+        // add/sub path and the castling dirty-piece encoding are all exercised.
+        // (The previous version force-recomputed BOTH sides, so it compared a
+        // full recompute with itself and could not fail.)
+        use crate::search::build_dirty_piece;
+        let line = [
+            "e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "e1g1", "f6e4", "d2d3", "e4f6",
+            "f3e5", "c6e5", "f1e1", "d7d6", "d3d4", "c8g4", "d4e5", "d6e5", "d1d8", "a8d8",
+            "c4f7", "e8f7", "c1g5", "f8e7", "g1f1", "h8e8",
         ];
-
         let h = net.hidden_size;
+        let mut board = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        let mut acc = NNUEAccumulator::new(h);
+        acc.force_recompute(&net, &board);
+        for (i, uci) in line.iter().enumerate() {
+            let legal = crate::movegen::generate_legal_moves(&board);
+            let mv = (0..legal.len).map(|k| legal.get(k))
+                .find(|&m| crate::types::move_to_uci(m) == *uci)
+                .unwrap_or_else(|| panic!("Finny test line: {} not legal at ply {}", uci, i));
+            let us = board.side_to_move;
+            let moved_pt = board.piece_type_at(crate::types::move_from(mv));
+            let captured_pt = board.captured_piece_type(mv);
+            let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt, &board.castle_rooks, &net);
+            assert!(board.make_move(mv), "Finny test line: make_move failed for {}", uci);
+            acc.push(dirty);
+            acc.materialize(&net, &board);
 
-        for fen in &moves_sequence {
-            let board = Board::from_fen(fen);
-            let piece_count = board.occupied().count_ones();
-
-            // Full recompute
-            let mut acc_full = NNUEAccumulator::new(h);
-            acc_full.force_recompute(&net, &board);
-            acc_full.recompute_threats_if_needed(&net, &board);
-            let full_result = net.forward(&acc_full, board.side_to_move, piece_count);
-
-            // Materialized from dirty state (simulates incremental)
-            let mut acc_incr = NNUEAccumulator::new(h);
-            acc_incr.force_recompute(&net, &board);
-            acc_incr.recompute_threats_if_needed(&net, &board);
-            let incr_result = net.forward(&acc_incr, board.side_to_move, piece_count);
-
-            assert_eq!(
-                full_result, incr_result,
-                "Finny consistency fail at {}: full={} incr={}",
-                fen, full_result, incr_result
-            );
+            let mut ref_acc = NNUEAccumulator::new(h);
+            ref_acc.force_recompute(&net, &board);
+            for (name, pov) in [("white", WHITE as usize), ("black", BLACK as usize)] {
+                let got = acc.psq.view(acc.top, pov);
+                let refv = ref_acc.psq.view(ref_acc.top, pov);
+                if got != refv {
+                    let j = (0..h).find(|&j| got[j] != refv[j]).unwrap();
+                    panic!("Finny incremental divergence after {} (ply {}): pov={} channel={} incr={} refresh={} fen={}",
+                        uci, i, name, j, got[j], refv[j], board.to_fen());
+                }
+            }
         }
     }
 
@@ -10035,17 +10017,9 @@ mod tests {
 
         crate::init();
 
-        let net_path = std::env::var("CODA_TEST_NET").ok()
-            .filter(|p| std::path::Path::new(p).exists())
-            .or_else(|| {
-                ["nets/net-v9-768th16x32-w15-e200s200-xray-fixed.nnue",
-                 "nets/net-v9-768th16x32-w0-e400s400-noxray.nnue",
-                 "net.nnue"]
-                    .iter()
-                    .find(|p| std::path::Path::new(p).exists())
-                    .map(|p| p.to_string())
-            });
-        let net_path = match net_path {
+        // CODA_TEST_NET, else the production net named by net.txt (the old
+        // hard-coded retired-net names made this skip on a clean checkout).
+        let net_path = match crate::search::test_net_path() {
             Some(p) => p,
             None => { eprintln!("Skipping Finny king-march: no net"); return; }
         };
