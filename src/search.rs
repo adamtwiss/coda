@@ -5899,10 +5899,6 @@ fn negamax(
         info.tt_pv_stack[ply_u] = tt_pv;
     }
 
-    // This node's halfmove clock, for converting its TT score later in the
-    // move loop, where `board` already holds the child position.
-    let node_halfmove = board.halfmove;
-
     if tt_hit {
         tt_move = tt_entry.best_move;
 
@@ -7419,7 +7415,7 @@ let singular_beta = tt_score_local - depth;
 
                 // LMR correction: TT bound already below alpha.
                 if tt_hit && tt_entry.flag != TT_FLAG_NONE {
-                    let tt_score_node = score_from_tt(tt_entry.score, ply, node_halfmove);
+                    let tt_score_node = score_from_tt(tt_entry.score, ply, board.halfmove);
                     // TT already says this node can't beat alpha.
                     if tt_score_node <= alpha {
                         reduction += clock_blend(info.root_depth, tp(&LMR_TTALPHA_CENTI), tp(&LMR_TTALPHA_SHALLOW_CENTI));
@@ -7595,7 +7591,7 @@ let singular_beta = tt_score_local - depth;
                     // TT-says-below-alpha term, applied to noisy moves
                     // too. Same tunables as the quiet block.
                     if tt_hit && tt_entry.flag != TT_FLAG_NONE {
-                        let tt_score_node = score_from_tt(tt_entry.score, ply, node_halfmove);
+                        let tt_score_node = score_from_tt(tt_entry.score, ply, board.halfmove);
                         if tt_score_node <= alpha {
                             reduction += clock_blend(info.root_depth, tp(&LMR_TTALPHA_CENTI), tp(&LMR_TTALPHA_SHALLOW_CENTI));
                         }
