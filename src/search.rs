@@ -5620,6 +5620,15 @@ macro_rules! trace_node {
     };
 }
 
+/// Convert a ProbCut eval-unit deficit (`candidate_beta - static_eval`) into
+/// SEE units (`see_value` uses 100 per pawn; `SEE_MATERIAL_SCALE` maps 100 SEE
+/// units to internal eval units, matching BNFP and QS delta pruning).
+#[inline]
+fn probcut_see_threshold(candidate_beta: i32, static_eval: i32, see_material_scale: i32) -> i32 {
+    let gap = (candidate_beta - static_eval).max(0);
+    gap * 100 / see_material_scale.max(1)
+}
+
 /// Negamax alpha-beta search.
 /// Main negamax search with all pruning, extensions, and reductions.
 fn negamax(
@@ -6632,7 +6641,8 @@ fn negamax(
         } else {
             probcut_beta
         };
-        let pc_tt_see_threshold = (pc_tt_beta - static_eval).max(0);
+        let see_scale = tp(&SEE_MATERIAL_SCALE);
+        let pc_tt_see_threshold = probcut_see_threshold(pc_tt_beta, static_eval, see_scale);
         // Improving-conditioned ProbCut depth: search one ply shallower when
         // improving. Bundled near-miss; tuned with the LMP/ProbCut cluster.
         let pc_depth = depth - 4 - improving as i32;
@@ -6656,7 +6666,7 @@ fn negamax(
             } else {
                 probcut_beta
             };
-            let candidate_see_threshold = (candidate_beta - static_eval).max(0);
+            let candidate_see_threshold = probcut_see_threshold(candidate_beta, static_eval, see_scale);
             if !see_ge(board, mv, candidate_see_threshold) { continue; }
 
             let pc_moved_pt = board.piece_type_at(move_from(mv));
@@ -10645,5 +10655,18 @@ mod tests {
         capped.ph_fl_on_root_fail_low();
         assert_eq!(capped.ponderhit_soft.load(Ordering::Relaxed), abs);
         assert_eq!(capped.ponderhit_time.load(Ordering::Relaxed), abs);
+    }
+
+    #[test]
+    fn probcut_see_threshold_converts_eval_to_see_units() {
+        let scale = tp(&SEE_MATERIAL_SCALE);
+        // An eval gap equal to one SEE pawn in internal units converts back to
+        // one SEE pawn (100), inverse of BNFP / QS delta's `* scale / 100`.
+        assert_eq!(probcut_see_threshold(scale, 0, scale), 100);
+        // Zero or negative gaps clamp to 0.
+        assert_eq!(probcut_see_threshold(100, 100, scale), 0);
+        assert_eq!(probcut_see_threshold(50, 200, scale), 0);
+        // Defensive: scale <= 0 cannot divide by zero.
+        assert_eq!(probcut_see_threshold(200, 0, 0), 20_000);
     }
 }
