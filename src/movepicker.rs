@@ -722,15 +722,36 @@ impl MovePicker {
         let offense_mover_w = crate::search::OFFENSE_MOVER_W_PCT.load(Ordering::Relaxed);
         let us = board.side_to_move;
         let them = 1 - us;
-        let occ = board.colors[us as usize] | board.colors[them as usize];
-        let enemy_non_pawns = board.colors[them as usize]
+        let their_occ = board.colors[them as usize];
+        let occ = board.colors[us as usize] | their_occ;
+        let enemy_non_pawns = their_occ
             & !(board.pieces[PAWN as usize] | board.pieces[KING as usize]);
-        let their_pawns = board.pieces[PAWN as usize] & board.colors[them as usize];
-        let enemy_pawn_attacks = if them == WHITE {
-            ((their_pawns & !FILE_A) << 7) | ((their_pawns & !FILE_H) << 9)
+        let their_pawns = board.pieces[PAWN as usize] & their_occ;
+        let enemy_pawn_attacks = crate::setwise::pawn_attacks_setwise(their_pawns, them);
+        // Tiered lesser-piece threat bitboards for quiet move ordering:
+        // squares attacked by enemy pieces strictly less valuable than the
+        // moving piece type (N/B -> pawns, R -> pawns|minors, Q -> pawns|minors|rooks).
+        // Computed only when quiet moves are actually generated (n > 0).
+        let (enemy_minor_attacks, enemy_rook_attacks) = if n > 0 {
+            let minor = enemy_pawn_attacks
+                | crate::setwise::knight_attacks_setwise(board.pieces[KNIGHT as usize] & their_occ)
+                | crate::setwise::bishop_attacks_setwise(board.pieces[BISHOP as usize] & their_occ, occ);
+            let rook = minor
+                | crate::setwise::rook_attacks_setwise(board.pieces[ROOK as usize] & their_occ, occ);
+            (minor, rook)
         } else {
-            ((their_pawns & !FILE_A) >> 9) | ((their_pawns & !FILE_H) >> 7)
+            (0, 0)
         };
+        let lesser_threats: [Bitboard; 8] = [
+            0,
+            enemy_pawn_attacks,
+            enemy_pawn_attacks,
+            enemy_minor_attacks,
+            enemy_rook_attacks,
+            0,
+            0,
+            0,
+        ];
 
         // Everything the per-move loop reads from `self` is fixed for this
         // generation, so it is resolved once here. A look-back ply with no
@@ -781,16 +802,27 @@ impl MovePicker {
             // Pawn history (weight tunable via PAWN_HIST_MULT_10X)
             score += pw * pawn_plane[gp][to as usize] as i32;
 
-            // Null-move threat: bonus for escaping the threatened square
-            if threat_sq >= 0 && from as i32 == threat_sq {
+            // Tiered lesser-piece threats for this mover's piece type:
+            // reward escaping a lesser-piece threat ONLY onto a square safe from
+            // lesser pieces, and symmetrically penalize stepping from a safe
+            // square into a lesser-piece attack (e.g., Queen onto pawn/minor/rook).
+            let pt_idx = pt.min(7) as usize;
+            let lesser = lesser_threats[pt_idx];
+            let from_bit = 1u64 << from;
+            let to_bit = 1u64 << to;
+            let from_threat = (lesser & from_bit) != 0;
+            let to_threat = (lesser & to_bit) != 0;
+
+            // Null-move threat: bonus for escaping the threatened square to a
+            // destination not immediately attacked by a lesser piece.
+            if threat_sq >= 0 && from as i32 == threat_sq && !to_threat {
                 score += null_threat_escape_bonus;
             }
 
-            // Escape-capture bonus: bonus for moving a piece off a threatened
-            // square. All four (Q/R/B/N) now tunable.
-            if threats & (1u64 << from) != 0 {
-                // Table instead of a match on piece type (jump table, mispredicts).
-                score += escape_bonus_by_pt[pt.min(7) as usize];
+            if from_threat && !to_threat {
+                score += escape_bonus_by_pt[pt_idx];
+            } else if !from_threat && to_threat {
+                score -= escape_bonus_by_pt[pt_idx];
             }
 
             // Quiet check bonus: moves that give check.
@@ -840,8 +872,9 @@ impl MovePicker {
                     _ => 0,  // king — no threat lift, too risky
                 };
                 if attacks_from_to & enemy_non_pawns != 0 {
-                    // Only skip if WE would be a bigger target than a pawn
-                    let unsafe_square = pt != 0 && (enemy_pawn_attacks & (1u64 << to)) != 0;
+                    // Skip offense lift if `to` is attacked by a lesser enemy piece
+                    // (e.g., pawn on minor/R/Q, minor on R/Q, rook on Q).
+                    let unsafe_square = to_threat;
                     if !unsafe_square {
                         let mut hits = attacks_from_to & enemy_non_pawns;
                         let mut t_val = 0;
@@ -1931,6 +1964,29 @@ mod quiet_check_bonus_tests {
         let knight_on_rook = threat_lift(ROOK, KNIGHT);
         assert!(pawn_on_knight > knight_on_rook && knight_on_rook > queen_on_knight);
         assert!(pawn_on_knight < bonus(), "a threat outranked a quiet check");
+    }
+
+    /// Tiered lesser-piece threat ordering: a Queen attacked by a rook gets
+    /// +ESCAPE_BONUS_Q when retreating to a safe square, 0 when stepping to
+    /// another rook/pawn-attacked square, and -ESCAPE_BONUS_Q when stepping
+    /// from a safe square into a lesser-piece attack.
+    #[test]
+    fn tiered_lesser_threats_escape_and_enter() {
+        let esc_q = crate::search::ESCAPE_BONUS_Q.load(std::sync::atomic::Ordering::Relaxed);
+        // White Qa1 attacked along the a-file by Black Ra8; Black pawn on c3 attacks b2.
+        let scores = quiet_scores("r6k/8/8/8/8/2p5/8/Q6K w - - 0 1");
+        let safe_escape = score_of(&scores, 0, 1);    // Qa1-b1 (safe from Ra8 & pc3)
+        let bad_escape_a2 = score_of(&scores, 0, 8);  // Qa1-a2 (still attacked by Ra8)
+        let bad_escape_b2 = score_of(&scores, 0, 9);  // Qa1-b2 (attacked by pc3)
+        assert_eq!(safe_escape, esc_q);
+        assert_eq!(bad_escape_a2, 0);
+        assert_eq!(bad_escape_b2, 0);
+
+        // White Qb1 NOT attacked by Ra8 (safe origin), stepping onto a1 (attacked by Ra8)
+        // must incur -ESCAPE_BONUS_Q.
+        let scores2 = quiet_scores("r6k/8/8/8/8/8/8/1Q5K w - - 0 1");
+        let hang_to_rook = score_of(&scores2, 1, 0); // Qb1-a1 (attacked by Ra8)
+        assert_eq!(hang_to_rook, -esc_q);
     }
 }
 
