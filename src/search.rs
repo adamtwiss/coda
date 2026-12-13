@@ -2141,6 +2141,15 @@ impl SearchInfo {
                 // `soft + slice` = "elapsed exceeds soft by 2×" in the
                 // post-hit frame regardless of how long the ponder ran.
                 let ph_soft = self.ponderhit_soft.load(Ordering::Relaxed);
+                // A root fail-low that began BEFORE the ponderhit never armed
+                // the suspension: ph_fl_on_root_fail_low returns early outside
+                // a post-hit frame. Main (the only thread that sets
+                // root_fail_low) arms it here on its first post-hit check
+                // instead. Same thread as the resolve-branch clear, so the
+                // two cannot race.
+                if ph_soft > 0 && !self.silent && self.root_fail_low.load(Ordering::Relaxed) {
+                    self.ph_fl_active.store(true, Ordering::Relaxed);
+                }
                 if ph_soft > 0 && !self.ph_fl_active.load(Ordering::Relaxed) {
                     // FL-EXT v3: while the MAIN thread's root fail-low is
                     // unresolved the soft band is suspended (SF: fail-low
@@ -4011,6 +4020,11 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
     let mut prev_best = NO_MOVE;
     info.root_prev_best = NO_MOVE;
     let bmc_slot = thread_id.min(info.thread_bmc.len() - 1);
+    // Reply to `best_move` from the last COMPLETED iteration. A stopped
+    // iteration leaves pv_table[0] holding a partial line, possibly for a
+    // different root move, so the ponder move is taken only from finished
+    // iterations and pv_table[0] is restored to that pair on exit.
+    let mut completed_ponder = NO_MOVE;
     for depth in 1..=effective_max {
         if info.stop.load(Ordering::Relaxed) { break; }
         info.root_depth = depth;
@@ -4057,6 +4071,11 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
         if info.pv_len[0] > 0 {
             best_move = info.pv_table[0][0];
         }
+        completed_ponder = if info.pv_len[0] >= 2 && info.pv_table[0][0] == best_move {
+            info.pv_table[0][1]
+        } else {
+            NO_MOVE
+        };
         // Publish a best-move change (vs the previous completed iteration) into
         // this helper's cross-thread bmc slot.
         if prev_best != NO_MOVE && best_move != prev_best {
@@ -4070,6 +4089,12 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
             && score.abs() >= tp(&SE_ROOT_DECIDED_CP);
         info.completed_depth = depth;
     }
+
+    // Hand back the completed iteration's pair, not a stopped iteration's
+    // partial PV (helper_run reads pv_table[0][1] as the ponder move).
+    info.pv_table[0][0] = best_move;
+    info.pv_table[0][1] = completed_ponder;
+    info.pv_len[0] = if completed_ponder != NO_MOVE { 2 } else if best_move != NO_MOVE { 1 } else { 0 };
 
     best_move
 }

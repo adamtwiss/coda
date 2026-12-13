@@ -394,6 +394,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 ponder_bank_ms = 0;
                 last_hit = false;
                 last_tm = None;
+                ponder_limits = None;
                 // Wait for any active search to finish before clearing state
                 if let Some(handle) = search_handle.take() {
                     suppress_bestmove.store(true, Ordering::Relaxed);
@@ -852,8 +853,17 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                         // non-zero here guarantees the soft/floor reads in the
                         // fresh-search block below see the matching values.
                         let wait_start = std::time::Instant::now();
-                        if is_ponder_search && !ext_stop.load(std::sync::atomic::Ordering::Relaxed)
-                            && si.ponderhit_time.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        // Whether the ponder search ended BEFORE a ponderhit
+                        // (it reached its depth limit while still pondering).
+                        // Only then has no post-hit time management run, so
+                        // only then is a fresh search below needed to use the
+                        // budget. If the search was still running at the hit,
+                        // its post-hit TM already decided when to stop, and a
+                        // fresh search would overrule an early stop.
+                        let ended_before_ponderhit = is_ponder_search
+                            && !ext_stop.load(std::sync::atomic::Ordering::Relaxed)
+                            && si.ponderhit_time.load(std::sync::atomic::Ordering::Acquire) == 0;
+                        if ended_before_ponderhit {
                             while !ext_stop.load(std::sync::atomic::Ordering::Relaxed)
                                 && si.ponderhit_time.load(std::sync::atomic::Ordering::Acquire) == 0 {
                                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -873,7 +883,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                         // than it would cold. The engine still gets the "ponder benefit"
                         // — just as extra depth rather than instant emit.
                         let mut fresh_elapsed = std::time::Duration::ZERO;
-                        if is_ponder_search && !ext_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        if ended_before_ponderhit && !ext_stop.load(std::sync::atomic::Ordering::Relaxed) {
                             let our_inc = if search_board.side_to_move == crate::types::WHITE {
                                 limits.winc
                             } else {
@@ -1106,6 +1116,14 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 // detect "was a ponder" via the handle alone).
                 if ponder_limits.is_some() {
                     pondermiss_pending = true;
+                    // The abandoned ponder search was paid a share of the
+                    // ponder bank at its `go ponder` and never got to use it;
+                    // refund it, otherwise every miss leaks 1/PONDER_BANK_SPREAD
+                    // of the bank. Nothing to settle for this move either.
+                    if let Some(prev) = last_tm.take() {
+                        ponder_bank_ms += prev.credit;
+                    }
+                    ponder_limits = None;
                 }
                 // Wait for search thread to finish and recover SearchInfo
                 if let Some(handle) = search_handle.take() {
