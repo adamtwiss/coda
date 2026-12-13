@@ -755,6 +755,15 @@ impl Board {
     /// non-QS node.
     #[inline]
     pub fn attacks_by_color(&self, color: Color) -> Bitboard {
+        let pawns = self.pieces[PAWN as usize] & self.colors[color as usize];
+        let pawn_att = crate::setwise::pawn_attacks_setwise(pawns, color);
+        self.attacks_by_color_with_pawns(color, pawn_att)
+    }
+
+    /// Same as `attacks_by_color`, reusing an already-computed `pawn_attacks`
+    /// bitboard for `color` to avoid redundant pawn shifts.
+    #[inline]
+    pub fn attacks_by_color_with_pawns(&self, color: Color, pawn_attacks: Bitboard) -> Bitboard {
         // Setwise attack aggregation. Replaces the per-square magic-lookup
         // loop that used to live here. See `src/setwise.rs`.
         // Verified bit-equivalent to the per-
@@ -764,14 +773,12 @@ impl Board {
         let occ = self.colors[0] | self.colors[1];
         let pieces = |pt: u8| self.pieces[pt as usize] & self.colors[c];
 
-        let pawns = pieces(PAWN);
         let knights = pieces(KNIGHT);
         let diag = pieces(BISHOP) | pieces(QUEEN);
         let orth = pieces(ROOK) | pieces(QUEEN);
         let king = pieces(KING);
 
-        let mut attacks: Bitboard = 0;
-        attacks |= crate::setwise::pawn_attacks_setwise(pawns, color);
+        let mut attacks: Bitboard = pawn_attacks;
         attacks |= crate::setwise::knight_attacks_setwise(knights);
         attacks |= crate::setwise::bishop_attacks_setwise(diag, occ);
         attacks |= crate::setwise::rook_attacks_setwise(orth, occ);
