@@ -415,6 +415,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 }
                 info.tt.clear();
                 info.history.clear();
+                crate::thread_pool::new_game();
                 info.cont.clear();
                 info.clear_correction_history();
                 info.clear_pawn_hist(); // was missing — stale data leaked between games

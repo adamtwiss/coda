@@ -45,6 +45,12 @@ pub fn eager_generation() -> bool {
 /// (`ensure_computed`). They MUST agree: replaying from deltas that were never
 /// generated would silently produce a wrong accumulator, so this is decided
 /// once per search rather than per node.
+///
+/// Process-global, so threads searching DIFFERENT positions at once
+/// (`datagen -t N`) can overwrite each other's mode mid-search. A
+/// thread-local version fixed that but cost ~3% cycles in the hot path
+/// (measured 2026-12-11), and UCI play is unaffected because Lazy-SMP
+/// helpers search main's root, so the global stays.
 pub static REFRESH_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
