@@ -5620,6 +5620,26 @@ macro_rules! trace_node {
     };
 }
 
+/// Refine a corrected static eval with a TT search bound when its direction
+/// agrees, mirroring Coda's QS stand-pat refinement. Rejects eval-only stubs
+/// (`depth < -1`), decisive scores, and near-50mr bounds that fail
+/// `tt_halfmove_ok`.
+#[inline]
+fn refine_eval_with_tt(static_eval: i32, tt_entry: &TTEntry, ply: i32, halfmove: u16) -> i32 {
+    if tt_entry.hit && tt_entry.depth >= -1 {
+        let tt_score = score_from_tt(tt_entry.score, ply, halfmove);
+        if tt_halfmove_ok(tt_score, halfmove)
+            && !is_decisive(tt_score)
+            && ((tt_entry.flag == TT_FLAG_LOWER && tt_score > static_eval)
+                || (tt_entry.flag == TT_FLAG_UPPER && tt_score < static_eval)
+                || tt_entry.flag == TT_FLAG_EXACT)
+        {
+            return tt_score;
+        }
+    }
+    static_eval
+}
+
 /// Negamax alpha-beta search.
 /// Main negamax search with all pruning, extensions, and reductions.
 fn negamax(
@@ -6165,6 +6185,7 @@ fn negamax(
     // under aggressive `(100-hm)/100` scaling. TT stores raw_eval; every
     // consumer scales fresh.
     let mut static_eval = -INFINITY;
+    let mut eval = -INFINITY;
     let mut raw_eval = -INFINITY;
     let mut scaled_eval = -INFINITY;
     let mut improving = false;
@@ -6214,6 +6235,10 @@ fn negamax(
         scaled_eval = apply_halfmove_scale(raw_eval, board.halfmove);
         // Apply correction history to the halfmove-scaled value
         static_eval = if FEAT_CORRECTION.load(Ordering::Relaxed) { corrected_eval(info, board, scaled_eval, ply_u) } else { scaled_eval };
+        // Refine the in-node pruning estimate with any agreeing TT search bound,
+        // mirroring QS stand-pat refinement. `static_eval` stays pure for
+        // `static_evals[]`, `improving`, hindsight, and corrhist training.
+        eval = refine_eval_with_tt(static_eval, &tt_entry, ply, board.halfmove);
         if ply_u < MAX_PLY {
             info.static_evals[ply_u] = static_eval;
         }
@@ -6332,7 +6357,7 @@ fn negamax(
             && depth <= tp10(&RAZOR_DEPTH_10X)
             && alpha.abs() < tp(&RAZOR_ALPHA_MAX)
             && info.excluded_move[ply_u] == NO_MOVE
-            && static_eval + tp(&RAZOR_MULT) * depth <= alpha
+            && eval + tp(&RAZOR_MULT) * depth <= alpha
         {
             info.stats.razor_attempts += 1;
             let v = quiescence(board, info, alpha, alpha + 1, ply);
@@ -6356,7 +6381,7 @@ fn negamax(
         // TB/mate guard: every peer skips RFP when eval is near mate/TB range.
         // Without this, RFP could cut a node where NNUE sees forced mate. (RFP audit RFP-3)
         if depth <= tp(&RFP_DEPTH) && ply > 0 && !tt_pv && !tt_move_is_quiet && info.excluded_move[ply_u] == NO_MOVE && FEAT_RFP.load(Ordering::Relaxed)
-            && static_eval.abs() < MATE_SCORE - 200 {
+            && eval.abs() < MATE_SCORE - 200 {
             let mut margin = if improving { depth * tp(&RFP_MARGIN_IMP) } else { depth * tp(&RFP_MARGIN_NOIMP) };
             // Root-depth-aware relaxation: + depth*(root_depth-thresh)+ *coef/100.
             // Zero at STC (root_depth <= thresh); grows with both remaining
@@ -6372,7 +6397,7 @@ fn negamax(
             // No qsearch confirmation of the cut: qsearch stands pat on this
             // same corrected eval, already above beta, so it can never refute
             // one (0 of 1.36M in warm-TT games). A real confirmation must search.
-            if static_eval - margin >= beta && !tb_loss_rfp_guard {
+            if eval - margin >= beta && !tb_loss_rfp_guard {
                 trace_node!(info, board.hash, ply, "rfp_cut", depth);
                 info.stats.rfp_cutoffs += 1;
                 // RFP_AUDIT (diagnostic): null-verify this static cutoff with
@@ -6420,8 +6445,8 @@ fn negamax(
                     };
                     info.stats.rfp_audit_var_attempts[var_bucket] += 1;
                     let mut r = tp10(&NMP_BASE_R_10X) + depth / tp10(&NMP_DEPTH_DIV_10X);
-                    if static_eval > beta {
-                        let eval_r = ((static_eval - beta) / tp(&NMP_EVAL_DIV)).min(tp10(&NMP_EVAL_MAX_10X));
+                    if eval > beta {
+                        let eval_r = ((eval - beta) / tp(&NMP_EVAL_DIV)).min(tp10(&NMP_EVAL_MAX_10X));
                         r += eval_r;
                     }
                     if depth - r < 1 { r = depth - 1; }
@@ -6450,10 +6475,10 @@ fn negamax(
                 // mate or TB bound never gets averaged with a centipawn
                 // eval. static_eval is already outside the mate band (gate
                 // above). At 0 this is exactly the old return.
-                let ret = static_eval - margin;
+                let ret = eval - margin;
                 let pct = tp(&RFP_RET_BLEND_PCT);
                 if pct != 0 && !is_decisive(beta) {
-                    let mid = (static_eval + beta) / 2;
+                    let mid = (eval + beta) / 2;
                     return ret + (mid - ret) * pct / 100;
                 }
                 return ret;
@@ -6467,7 +6492,7 @@ fn negamax(
         + (any_threat_count - 2).max(0) * 64;
 
     if depth >= tp10(&NMP_MIN_DEPTH_10X) && !in_check && ply > 0 && stm_non_pawn != 0
-        && beta - alpha == 1 && static_eval >= beta + nmp_threat_margin
+        && beta - alpha == 1 && eval >= beta + nmp_threat_margin
         && !prev_was_null  // Prevent consecutive null moves
         && ply >= info.nmp_min_ply  // Ply barrier: verification subtree cannot re-trigger NMP (audit B1)
         && beta.abs() < MATE_IN_MAX_PLY  // Skip NMP for mate/TB scores
@@ -6485,8 +6510,8 @@ fn negamax(
         if !board.undo_stack.is_empty() && board.undo_stack[board.undo_stack.len() - 1].captured != NO_PIECE_TYPE {
             r += 1;
         }
-        if static_eval > beta {
-            let eval_r = ((static_eval - beta) / tp(&NMP_EVAL_DIV)).min(tp10(&NMP_EVAL_MAX_10X));
+        if eval > beta {
+            let eval_r = ((eval - beta) / tp(&NMP_EVAL_DIV)).min(tp10(&NMP_EVAL_MAX_10X));
             r += eval_r;
         }
         // Clamp so null-move search is at least depth 1
@@ -6570,7 +6595,7 @@ fn negamax(
     // the plain 2-ply definition, matching SF's ordering); upgrades LMP's
     // (2 - improving) divisor, ProbCut's margin and LMR's !improving bump
     // for the remainder of the node.
-    if !in_check && static_eval >= beta {
+    if !in_check && eval >= beta {
         improving = true;
     }
 
@@ -6632,7 +6657,7 @@ fn negamax(
         } else {
             probcut_beta
         };
-        let pc_tt_see_threshold = (pc_tt_beta - static_eval).max(0);
+        let pc_tt_see_threshold = (pc_tt_beta - eval).max(0);
         // Improving-conditioned ProbCut depth: search one ply shallower when
         // improving. Bundled near-miss; tuned with the LMP/ProbCut cluster.
         let pc_depth = depth - 4 - improving as i32;
@@ -6656,7 +6681,7 @@ fn negamax(
             } else {
                 probcut_beta
             };
-            let candidate_see_threshold = (candidate_beta - static_eval).max(0);
+            let candidate_see_threshold = (candidate_beta - eval).max(0);
             if !see_ge(board, mv, candidate_see_threshold) { continue; }
 
             let pc_moved_pt = board.piece_type_at(move_from(mv));
@@ -6932,7 +6957,7 @@ fn negamax(
             // Shallow searches want a larger margin here — see LMP_ROOT_KNEE.
             let lmp_margin = tp(&LMP_MARGIN_THRESH)
                 + (tp(&LMP_ROOT_KNEE) - info.root_depth).max(0) * tp(&LMP_ROOT_COEF);
-            if static_eval > -INFINITY && alpha - static_eval >= lmp_margin {
+            if eval > -INFINITY && alpha - eval >= lmp_margin {
                 lmp_limit = (lmp_limit * tp(&LMP_MARGIN_PCT) / 100).max(1);
             }
             // The gives_direct_check carve sits inside the movecount test — only
@@ -6979,7 +7004,7 @@ fn negamax(
         // 5/6 reference engines order it this way.
         // Skip quiet moves when static eval + margin is below alpha. Uses shared
         // lmr_d for both gate and margin.
-        if ply > 0 && static_eval > -INFINITY && !in_check
+        if ply > 0 && eval > -INFINITY && !in_check
             && !is_cap && !is_promo
             && !is_loss(best_score)
             && beta < MATE_IN_MAX_PLY  // forced-win guard: don't futility-prune quiets while proving a win
@@ -6990,7 +7015,7 @@ fn negamax(
             let hist_adj = main_hist / 128;
             let threats_adj = any_threat_count * tp(&FUT_THREATS_MARGIN);
             let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d * tp(&FUT_PER_DEPTH));
-            let futility_value = static_eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH) + hist_adj + threats_adj - mc_adj;
+            let futility_value = eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH) + hist_adj + threats_adj - mc_adj;
             // Direct-check carve-out + strong-history exemption: a move that
             // gives check, or one our own history rates highly, is not futile.
             if futility_value <= alpha && main_hist < tp(&FUT_HIST_EXEMPT) && !board.gives_direct_check(mv) {
@@ -7195,8 +7220,8 @@ let singular_beta = tt_score_local - depth;
         // that give direct check.
         if FEAT_BAD_NOISY.load(Ordering::Relaxed) && is_cap && !in_check && ply > 0 && depth <= tp10(&BAD_NOISY_DEPTH_10X) && mv != tt_move
             && !is_promo && !is_loss(best_score)
-            && static_eval > -INFINITY
-            && static_eval + depth * tp(&BAD_NOISY_MARGIN)
+            && eval > -INFINITY
+            && eval + depth * tp(&BAD_NOISY_MARGIN)
                 + see_value(captured_pt) * tp(&SEE_MATERIAL_SCALE) / 100 * tp(&BNFP_VICTIM_PCT) / 100
                 + crate::movepicker::capt_hist_score_static(board, &info.history, mv) / tp(&BNFP_CAPT_HIST_DIV).max(1)
                 <= alpha
@@ -10645,5 +10670,39 @@ mod tests {
         capped.ph_fl_on_root_fail_low();
         assert_eq!(capped.ponderhit_soft.load(Ordering::Relaxed), abs);
         assert_eq!(capped.ponderhit_time.load(Ordering::Relaxed), abs);
+    }
+
+    #[test]
+    fn refine_eval_with_tt_respects_bound_direction_and_guards() {
+        let tt = TT::new(1);
+        let base = 100;
+
+        // LOWER raises eval when above base, ignores when below.
+        tt.store(1, 3, 180, TT_FLAG_LOWER, NO_MOVE, base, false);
+        assert_eq!(refine_eval_with_tt(base, &tt.probe(1), 2, 0), 180);
+        tt.store(2, 3, 40, TT_FLAG_LOWER, NO_MOVE, base, false);
+        assert_eq!(refine_eval_with_tt(base, &tt.probe(2), 2, 0), base);
+
+        // UPPER lowers eval when below base, ignores when above.
+        tt.store(3, 3, 20, TT_FLAG_UPPER, NO_MOVE, base, false);
+        assert_eq!(refine_eval_with_tt(base, &tt.probe(3), 2, 0), 20);
+        tt.store(4, 3, 220, TT_FLAG_UPPER, NO_MOVE, base, false);
+        assert_eq!(refine_eval_with_tt(base, &tt.probe(4), 2, 0), base);
+
+        // EXACT always replaces non-decisive eval.
+        tt.store(5, 3, -50, TT_FLAG_EXACT, NO_MOVE, base, true);
+        assert_eq!(refine_eval_with_tt(base, &tt.probe(5), 2, 0), -50);
+
+        // Eval-only stub (depth -2) is ignored.
+        tt.store(6, -2, -INFINITY, TT_FLAG_UPPER, NO_MOVE, base, false);
+        assert_eq!(refine_eval_with_tt(base, &tt.probe(6), 2, 0), base);
+
+        // Decisive TT score is ignored.
+        tt.store(7, 3, score_to_tt(MATE_SCORE - 5, 2), TT_FLAG_LOWER, NO_MOVE, base, false);
+        assert_eq!(refine_eval_with_tt(base, &tt.probe(7), 2, 0), base);
+
+        // Near-50mr large bound blocked by tt_halfmove_ok.
+        tt.store(8, 3, 250, TT_FLAG_LOWER, NO_MOVE, base, false);
+        assert_eq!(refine_eval_with_tt(base, &tt.probe(8), 2, 95), base);
     }
 }
