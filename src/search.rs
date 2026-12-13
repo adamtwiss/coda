@@ -548,9 +548,14 @@ tunables!(
     (QS_MAX_CAPTURES, 3, 2, 32, 2.0, false),
     (CORR_W_PAWN, 123, 100, 600, 25.0, true),
     (CORR_W_NP, 127, 0, 400, 17.5, true),
-    // There is deliberately no minor-key or major-key correction source:
-    // both are strict subsets of non_pawn_key, so such terms are redundant
-    // with np_corr and simply consume SPSA budget at weight 0.
+    // King-inclusive minor (K+N+B) and major (K+R+Q) correction sources.
+    // Unlike `non_pawn_key` (per-color, king-excluded), these hash both kings
+    // together with one piece class across both colors, capturing king-safety
+    // and endgame-king placement while generalizing across moves of the other
+    // piece class. Seeded at half of CORR_W_NP (127 / 2 ≈ 64) with the same
+    // SPSA range and step as CORR_W_NP.
+    (CORR_W_MINOR, 64, 0, 400, 17.5, true),
+    (CORR_W_MAJOR, 64, 0, 400, 17.5, true),
     (CORR_W_CONT, 195, 0, 400, 18.5, true),
     // Transition (zobrist-delta) correction weight (Cinder idea): correction
     // keyed by hash(ply-1) ^ hash(ply) — a hash of the last move IN CONTEXT
@@ -1162,11 +1167,15 @@ const SAT_TIEBREAK_W: i32 = 40;
 
 const CORR_HIST_SIZE: usize = 16384;
 
-/// The four correction-history tables. One instance is shared by every
+/// The six correction-history tables. One instance is shared by every
 /// search thread through an `Arc` (see `refresh_helper_common`), so all
 /// threads train and read the same tables instead of each helper working
 /// on a private copy of main's whose updates were thrown away at the end
 /// of the search.
+///
+/// Storage is `AtomicI16`: every entry is clamped to ±CORR_HIST_LIMIT (1024),
+/// which fits comfortably in `i16` while halving the shared L2/L3 footprint
+/// (~1.70 MiB total across all six tables vs ~3.14 MiB previously).
 ///
 /// Memory ordering: every entry is an independent counter that is read as a
 /// whole value and written as a whole clamped value; no entry publishes any
@@ -1175,14 +1184,18 @@ const CORR_HIST_SIZE: usize = 16384;
 /// gravity step; they can never produce an out-of-range value.
 pub struct CorrTables {
     /// Pawn correction history: [stm][pawn_hash % size]
-    pawn: Box<[[std::sync::atomic::AtomicI32; CORR_HIST_SIZE]; 2]>,
+    pawn: Box<[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]>,
     /// Non-pawn correction history: [stm][color][nonpawn_hash % size]
-    np: Box<[[[std::sync::atomic::AtomicI32; CORR_HIST_SIZE]; 2]; 2]>,
+    np: Box<[[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]; 2]>,
+    /// King-inclusive minor-piece correction history: [stm][minor_key % size]
+    minor: Box<[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]>,
+    /// King-inclusive major-piece correction history: [stm][major_key % size]
+    major: Box<[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]>,
     /// Paired continuation correction: [prev_piece][prev_to][cur_piece][cur_to],
     /// go_piece 1-12 (slot 0 unused). Read/updated at ply-2 and ply-4 offsets.
-    cont: Box<[[[[std::sync::atomic::AtomicI32; 64]; 13]; 64]; 13]>,
+    cont: Box<[[[[std::sync::atomic::AtomicI16; 64]; 13]; 64]; 13]>,
     /// Transition correction history: [stm][(hash(ply-1) ^ hash(ply)) % size]
-    trans: Box<[[std::sync::atomic::AtomicI32; CORR_HIST_SIZE]; 2]>,
+    trans: Box<[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]>,
 }
 
 impl CorrTables {
@@ -1190,6 +1203,8 @@ impl CorrTables {
         std::sync::Arc::new(CorrTables {
             pawn: alloc_zeroed_box(),
             np: alloc_zeroed_box(),
+            minor: alloc_zeroed_box(),
+            major: alloc_zeroed_box(),
             cont: alloc_zeroed_box(),
             trans: alloc_zeroed_box(),
         })
@@ -1199,6 +1214,8 @@ impl CorrTables {
     fn clear(&self) {
         for row in self.pawn.iter() { for e in row.iter() { e.store(0, Ordering::Relaxed); } }
         for mat in self.np.iter() { for row in mat.iter() { for e in row.iter() { e.store(0, Ordering::Relaxed); } } }
+        for row in self.minor.iter() { for e in row.iter() { e.store(0, Ordering::Relaxed); } }
+        for row in self.major.iter() { for e in row.iter() { e.store(0, Ordering::Relaxed); } }
         for a in self.cont.iter() { for b in a.iter() { for c in b.iter() { for e in c.iter() { e.store(0, Ordering::Relaxed); } } } }
         for row in self.trans.iter() { for e in row.iter() { e.store(0, Ordering::Relaxed); } }
     }
@@ -1207,6 +1224,8 @@ impl CorrTables {
     fn assert_clear_for_test(&self) {
         for row in self.pawn.iter() { for e in row.iter() { assert_eq!(e.load(Ordering::Relaxed), 0, "pawn correction history was not cleared"); } }
         for mat in self.np.iter() { for row in mat.iter() { for e in row.iter() { assert_eq!(e.load(Ordering::Relaxed), 0, "non-pawn correction history was not cleared"); } } }
+        for row in self.minor.iter() { for e in row.iter() { assert_eq!(e.load(Ordering::Relaxed), 0, "minor correction history was not cleared"); } }
+        for row in self.major.iter() { for e in row.iter() { assert_eq!(e.load(Ordering::Relaxed), 0, "major correction history was not cleared"); } }
         for a in self.cont.iter() { for b in a.iter() { for c in b.iter() { for e in c.iter() { assert_eq!(e.load(Ordering::Relaxed), 0, "continuation correction history was not cleared"); } } } }
         for row in self.trans.iter() { for e in row.iter() { assert_eq!(e.load(Ordering::Relaxed), 0, "transition correction history was not cleared"); } }
     }
@@ -2777,15 +2796,19 @@ fn prefetch_corr_rows(info: &SearchInfo, board: &Board, ply: usize) {
         let stm = board.side_to_move as usize;
         unsafe {
             let pawn_idx = (board.pawn_hash as usize) & (CORR_HIST_SIZE - 1);
-            _mm_prefetch(&info.corr.pawn[stm][pawn_idx] as *const std::sync::atomic::AtomicI32 as *const i8, _MM_HINT_T0);
+            _mm_prefetch(&info.corr.pawn[stm][pawn_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
             let wnp_idx = (board.non_pawn_key[WHITE as usize] as usize) & (CORR_HIST_SIZE - 1);
-            _mm_prefetch(&info.corr.np[stm][WHITE as usize][wnp_idx] as *const std::sync::atomic::AtomicI32 as *const i8, _MM_HINT_T0);
+            _mm_prefetch(&info.corr.np[stm][WHITE as usize][wnp_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
             let bnp_idx = (board.non_pawn_key[BLACK as usize] as usize) & (CORR_HIST_SIZE - 1);
-            _mm_prefetch(&info.corr.np[stm][BLACK as usize][bnp_idx] as *const std::sync::atomic::AtomicI32 as *const i8, _MM_HINT_T0);
+            _mm_prefetch(&info.corr.np[stm][BLACK as usize][bnp_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
+            let minor_idx = (board.minor_key as usize) & (CORR_HIST_SIZE - 1);
+            _mm_prefetch(&info.corr.minor[stm][minor_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
+            let major_idx = (board.major_key as usize) & (CORR_HIST_SIZE - 1);
+            _mm_prefetch(&info.corr.major[stm][major_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
             if let Some(last) = board.undo_stack.last() {
                 if last.mv != NO_MOVE {
                     let trans_idx = ((board.hash ^ last.hash) as usize) & (CORR_HIST_SIZE - 1);
-                    _mm_prefetch(&info.corr.trans[stm][trans_idx] as *const std::sync::atomic::AtomicI32 as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(&info.corr.trans[stm][trans_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
                 }
             }
             // cont_corr rows: same index derivation as cont_corr_value.
@@ -2798,7 +2821,7 @@ fn prefetch_corr_rows(info: &SearchInfo, board: &Board, ply: usize) {
                             let pp = info.moved_piece_stack[ply - off] as usize;
                             let pt = info.moved_to_stack[ply - off] as usize;
                             if pp != 0 && pp < crate::movepicker::CONT_PLANES && pt < 64 {
-                                _mm_prefetch(&info.corr.cont[pp][pt][cur_p][cur_t] as *const std::sync::atomic::AtomicI32 as *const i8, _MM_HINT_T0);
+                                _mm_prefetch(&info.corr.cont[pp][pt][cur_p][cur_t] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
                             }
                         }
                     }
@@ -2839,17 +2862,21 @@ fn checkers_for_node(info: &SearchInfo, board: &Board, ply: usize) -> Bitboard {
 fn correction_value(info: &SearchInfo, board: &Board, ply: usize) -> i32 {
     let stm = board.side_to_move as usize;
     let pawn_idx = (board.pawn_hash as usize) & (CORR_HIST_SIZE - 1);
-    let pawn_corr = info.corr.pawn[stm][pawn_idx].load(Ordering::Relaxed) as i64;
+    let pawn_corr = info.corr.pawn[stm][pawn_idx].load(Ordering::Relaxed) as i32;
     let white_np_idx = (board.non_pawn_key[WHITE as usize] as usize) & (CORR_HIST_SIZE - 1);
-    let white_np_corr = info.corr.np[stm][WHITE as usize][white_np_idx].load(Ordering::Relaxed) as i64;
+    let white_np_corr = info.corr.np[stm][WHITE as usize][white_np_idx].load(Ordering::Relaxed) as i32;
     let black_np_idx = (board.non_pawn_key[BLACK as usize] as usize) & (CORR_HIST_SIZE - 1);
-    let black_np_corr = info.corr.np[stm][BLACK as usize][black_np_idx].load(Ordering::Relaxed) as i64;
-    let cont_corr = cont_corr_value(info, ply);
+    let black_np_corr = info.corr.np[stm][BLACK as usize][black_np_idx].load(Ordering::Relaxed) as i32;
+    let minor_idx = (board.minor_key as usize) & (CORR_HIST_SIZE - 1);
+    let minor_corr = info.corr.minor[stm][minor_idx].load(Ordering::Relaxed) as i32;
+    let major_idx = (board.major_key as usize) & (CORR_HIST_SIZE - 1);
+    let major_corr = info.corr.major[stm][major_idx].load(Ordering::Relaxed) as i32;
+    let cont_corr = cont_corr_value(info, ply) as i32;
     let trans_corr = if !board.undo_stack.is_empty() {
         let last = &board.undo_stack[board.undo_stack.len() - 1];
         if last.mv != NO_MOVE {
             let trans_idx = ((board.hash ^ last.hash) as usize) & (CORR_HIST_SIZE - 1);
-            info.corr.trans[stm][trans_idx].load(Ordering::Relaxed) as i64
+            info.corr.trans[stm][trans_idx].load(Ordering::Relaxed) as i32
         } else { 0 }
     } else { 0 };
     // i32 throughout, one divide by DIV * GRAIN. Bit-identical to the former
@@ -2864,11 +2891,13 @@ fn correction_value(info: &SearchInfo, board: &Board, ply: usize) -> i32 {
     // test that every NEGATIVE correction fails, a ~50/50 data-dependent
     // branch that also sent half the calls down the slow 64-bit divide, and
     // the second divide was serial behind it on the static-eval chain.
-    let weighted = pawn_corr as i32 * tp(&CORR_W_PAWN)
-        + white_np_corr as i32 * tp(&CORR_W_NP)
-        + black_np_corr as i32 * tp(&CORR_W_NP)
-        + cont_corr as i32 * tp(&CORR_W_CONT)
-        + trans_corr as i32 * tp(&CORR_W_TRANS);
+    let weighted = pawn_corr * tp(&CORR_W_PAWN)
+        + white_np_corr * tp(&CORR_W_NP)
+        + black_np_corr * tp(&CORR_W_NP)
+        + minor_corr * tp(&CORR_W_MINOR)
+        + major_corr * tp(&CORR_W_MAJOR)
+        + cont_corr * tp(&CORR_W_CONT)
+        + trans_corr * tp(&CORR_W_TRANS);
     let divisor = tp(&CORR_HIST_DIV).max(1) * tp(&CORR_HIST_GRAIN_T).max(1);
     weighted / divisor
 }
@@ -2892,7 +2921,7 @@ fn corrected_eval(info: &SearchInfo, board: &Board, raw_eval: i32, ply: usize) -
 }
 
 /// Update correction history entry with gravity.
-fn update_corr_entry(entry: &std::sync::atomic::AtomicI32, scaled_err: i32, cap_div_10x: i32) {
+fn update_corr_entry(entry: &std::sync::atomic::AtomicI16, scaled_err: i32, cap_div_10x: i32) {
     // Proportional gravity (consensus: every top engine uses this)
     // Self-limiting: values near the limit get pulled back harder
     // cap_div_10x is stored × 10 (fixed-point); cap = LIMIT * 10 / cap_div_10x.
@@ -2900,9 +2929,9 @@ fn update_corr_entry(entry: &std::sync::atomic::AtomicI32, scaled_err: i32, cap_
     let bonus = scaled_err.clamp(-cap, cap);
     // Whole-value read-modify-write; a concurrent writer loses a step, never
     // the clamp (see CorrTables).
-    let old = entry.load(Ordering::Relaxed);
+    let old = entry.load(Ordering::Relaxed) as i32;
     let new = (old + bonus - old * bonus.abs() / CORR_HIST_LIMIT).clamp(-CORR_HIST_LIMIT, CORR_HIST_LIMIT);
-    entry.store(new, Ordering::Relaxed);
+    entry.store(new as i16, Ordering::Relaxed);
 }
 
 /// Update all correction history tables.
@@ -2937,6 +2966,12 @@ fn update_correction_history(info: &mut SearchInfo, board: &Board, search_score:
     update_corr_entry(&info.corr.np[stm][WHITE as usize][white_np_idx], scaled_err, cap_div);
     let black_np_idx = (board.non_pawn_key[BLACK as usize] as usize) & (CORR_HIST_SIZE - 1);
     update_corr_entry(&info.corr.np[stm][BLACK as usize][black_np_idx], scaled_err, cap_div);
+
+    // King-inclusive minor and major corrections
+    let minor_idx = (board.minor_key as usize) & (CORR_HIST_SIZE - 1);
+    update_corr_entry(&info.corr.minor[stm][minor_idx], scaled_err, cap_div);
+    let major_idx = (board.major_key as usize) & (CORR_HIST_SIZE - 1);
+    update_corr_entry(&info.corr.major[stm][major_idx], scaled_err, cap_div);
 
     // Continuation correction — paired 2-ply/4-ply (H1). Index by the LAST move
     // (ply-1); update the ply-2 and ply-4 subtables. Reads moved_piece_stack
@@ -6406,6 +6441,10 @@ fn negamax(
                         let c2 = info.corr.np[stm][WHITE as usize][wnp].load(Ordering::Relaxed) as i64 * tp(&CORR_W_NP) as i64 / scale;
                         let bnp = (board.non_pawn_key[BLACK as usize] as usize) & (CORR_HIST_SIZE - 1);
                         let c3 = info.corr.np[stm][BLACK as usize][bnp].load(Ordering::Relaxed) as i64 * tp(&CORR_W_NP) as i64 / scale;
+                        let mn_idx = (board.minor_key as usize) & (CORR_HIST_SIZE - 1);
+                        let c_mn = info.corr.minor[stm][mn_idx].load(Ordering::Relaxed) as i64 * tp(&CORR_W_MINOR) as i64 / scale;
+                        let mj_idx = (board.major_key as usize) & (CORR_HIST_SIZE - 1);
+                        let c_mj = info.corr.major[stm][mj_idx].load(Ordering::Relaxed) as i64 * tp(&CORR_W_MAJOR) as i64 / scale;
                         let c4 = cont_corr_value(info, ply_u) * tp(&CORR_W_CONT) as i64 / scale;
                         let c5 = if let Some(last) = board.undo_stack.last() {
                             if last.mv != NO_MOVE {
@@ -6413,8 +6452,8 @@ fn negamax(
                                 info.corr.trans[stm][ti].load(Ordering::Relaxed) as i64 * tp(&CORR_W_TRANS) as i64 / scale
                             } else { 0 }
                         } else { 0 };
-                        let mx = c1.max(c2).max(c3).max(c4).max(c5);
-                        let mn = c1.min(c2).min(c3).min(c4).min(c5);
+                        let mx = c1.max(c2).max(c3).max(c_mn).max(c_mj).max(c4).max(c5);
+                        let mn = c1.min(c2).min(c3).min(c_mn).min(c_mj).min(c4).min(c5);
                         let spread = mx - mn;
                         if spread < 8 { 0 } else if spread < 24 { 1 } else { 2 }
                     };
@@ -9228,6 +9267,8 @@ mod tests {
         let lim = CORR_HIST_LIMIT as i64;
         let worst = lim * max_of("CORR_W_PAWN")
             + 2 * lim * max_of("CORR_W_NP")
+            + lim * max_of("CORR_W_MINOR")
+            + lim * max_of("CORR_W_MAJOR")
             + 2 * lim * max_of("CORR_W_CONT")
             + lim * max_of("CORR_W_TRANS");
         assert!(worst < i32::MAX as i64, "corr blend can overflow i32: {}", worst);
@@ -9946,9 +9987,9 @@ mod tests {
     ///     updates produce equal magnitude changes from 0).
     /// Test shim: the tables are atomic; the unit tests reason about plain values.
     fn upd_test(e: &mut i32, scaled_err: i32, cap_div_10x: i32) {
-        let a = std::sync::atomic::AtomicI32::new(*e);
+        let a = std::sync::atomic::AtomicI16::new(*e as i16);
         update_corr_entry(&a, scaled_err, cap_div_10x);
-        *e = a.load(Ordering::Relaxed);
+        *e = a.load(Ordering::Relaxed) as i32;
     }
 
     #[test]
@@ -10044,6 +10085,8 @@ mod tests {
         let pawn_idx = (board.pawn_hash as usize) & (CORR_HIST_SIZE - 1);
         let white_np_idx = (board.non_pawn_key[WHITE as usize] as usize) & (CORR_HIST_SIZE - 1);
         let black_np_idx = (board.non_pawn_key[BLACK as usize] as usize) & (CORR_HIST_SIZE - 1);
+        let minor_idx = (board.minor_key as usize) & (CORR_HIST_SIZE - 1);
+        let major_idx = (board.major_key as usize) & (CORR_HIST_SIZE - 1);
 
         // The slot indexed by the test position's hash must be non-zero
         // in every per-position table. cont_corr is excluded — needs a
@@ -10054,6 +10097,10 @@ mod tests {
             "white np_corr slot must be written");
         assert!(info.corr.np[stm][BLACK as usize][black_np_idx].load(Ordering::Relaxed) != 0,
             "black np_corr slot must be written");
+        assert!(info.corr.minor[stm][minor_idx].load(Ordering::Relaxed) != 0,
+            "minor_corr slot must be written");
+        assert!(info.corr.major[stm][major_idx].load(Ordering::Relaxed) != 0,
+            "major_corr slot must be written");
 
         // Apply repeatedly to escape integer-division flooring at
         // current default grain (CORR_HIST_GRAIN_T=11). Each call

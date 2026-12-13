@@ -20,6 +20,8 @@ pub struct UndoInfo {
     pub hash: u64,
     pub pawn_hash: u64,
     pub non_pawn_key: [u64; 2],
+    pub minor_key: u64,
+    pub major_key: u64,
 }
 
 /// The board state.
@@ -42,6 +44,8 @@ pub struct Board {
     pub hash: u64,           // Zobrist hash
     pub pawn_hash: u64,      // Zobrist hash of pawns only (for correction history)
     pub non_pawn_key: [u64; 2], // per-color non-pawn, non-king piece Zobrist keys
+    pub minor_key: u64,      // Zobrist hash of both kings + all minor pieces (N, B)
+    pub major_key: u64,      // Zobrist hash of both kings + all major pieces (R, Q)
     pub undo_stack: Vec<UndoInfo>,
     /// Threat deltas accumulated during make_move (cleared on each make_move).
     /// Used by the NNUE threat accumulator for incremental updates.
@@ -229,6 +233,8 @@ impl Board {
             hash: 0,
             pawn_hash: 0,
             non_pawn_key: [0; 2],
+            minor_key: 0,
+            major_key: 0,
             undo_stack: Vec::with_capacity(512),
             threat_deltas: Vec::with_capacity(128),
             pawn_pair_deltas: Vec::with_capacity(crate::pawn_pair::MAX_PAWN_PAIR_DELTAS),
@@ -291,16 +297,30 @@ impl Board {
         self.mailbox[sq as usize] = NO_PIECE_TYPE;
     }
 
+    #[inline]
+    fn xor_aux_keys(&mut self, color: Color, pt: u8, k: u64) {
+        if pt == PAWN {
+            self.pawn_hash ^= k;
+        } else if pt == KING {
+            self.minor_key ^= k;
+            self.major_key ^= k;
+        } else {
+            self.non_pawn_key[color as usize] ^= k;
+            if pt == KNIGHT || pt == BISHOP {
+                self.minor_key ^= k;
+            } else {
+                self.major_key ^= k;
+            }
+        }
+    }
+
     /// Put a piece on the board with hash update.
     #[inline]
     fn put_piece(&mut self, color: Color, pt: u8, sq: u8) {
         self.put_piece_no_hash(color, pt, sq);
         let k = piece_key(make_piece(color, pt), sq);
         self.hash ^= k;
-        if pt == PAWN { self.pawn_hash ^= k; }
-        else if pt != KING {
-            self.non_pawn_key[color as usize] ^= k;
-        }
+        self.xor_aux_keys(color, pt, k);
     }
 
     /// Remove a piece from the board with hash update.
@@ -309,10 +329,7 @@ impl Board {
         self.remove_piece_no_hash(color, pt, sq);
         let k = piece_key(make_piece(color, pt), sq);
         self.hash ^= k;
-        if pt == PAWN { self.pawn_hash ^= k; }
-        else if pt != KING {
-            self.non_pawn_key[color as usize] ^= k;
-        }
+        self.xor_aux_keys(color, pt, k);
     }
 
     /// Move a piece on the board with hash update.
@@ -362,10 +379,7 @@ impl Board {
         let p = make_piece(color, pt);
         let k = piece_key(p, from) ^ piece_key(p, to);
         self.hash ^= k;
-        if pt == PAWN { self.pawn_hash ^= k; }
-        else if pt != KING {
-            self.non_pawn_key[color as usize] ^= k;
-        }
+        self.xor_aux_keys(color, pt, k);
     }
 
     /// FIDE Art 5.2: insufficient material to deliver checkmate, by either side.
@@ -711,15 +725,17 @@ impl Board {
                 self.pawn_hash ^= piece_key(make_piece(color, PAWN), sq);
             }
         }
-        // Compute per-color non-pawn key
+        // Compute per-color non-pawn key and king-inclusive minor/major keys
         self.non_pawn_key = [0; 2];
+        self.minor_key = 0;
+        self.major_key = 0;
         for color in 0..2u8 {
-            for pt in [KNIGHT, BISHOP, ROOK, QUEEN] {
+            for pt in [KNIGHT, BISHOP, ROOK, QUEEN, KING] {
                 let mut bb = self.pieces[pt as usize] & self.colors[color as usize];
                 while bb != 0 {
                     let sq = pop_lsb(&mut bb) as u8;
                     let k = piece_key(make_piece(color, pt), sq);
-                    self.non_pawn_key[color as usize] ^= k;
+                    self.xor_aux_keys(color, pt, k);
                 }
             }
         }
@@ -1210,6 +1226,8 @@ impl Board {
             hash: self.hash,
             pawn_hash: self.pawn_hash,
             non_pawn_key: self.non_pawn_key,
+            minor_key: self.minor_key,
+            major_key: self.major_key,
         });
 
         // Remove EP hash — only if the old EP was "legal" (we, side_to_move,
@@ -1443,6 +1461,8 @@ impl Board {
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
         self.non_pawn_key = undo.non_pawn_key;
+        self.minor_key = undo.minor_key;
+        self.major_key = undo.major_key;
 
         if us == BLACK {
             self.fullmove -= 1;
@@ -1463,6 +1483,8 @@ impl Board {
             hash: self.hash,
             pawn_hash: self.pawn_hash,
             non_pawn_key: self.non_pawn_key,
+            minor_key: self.minor_key,
+            major_key: self.major_key,
         });
 
         if self.ep_square != NO_SQUARE {
@@ -1489,6 +1511,8 @@ impl Board {
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
         self.non_pawn_key = undo.non_pawn_key;
+        self.minor_key = undo.minor_key;
+        self.major_key = undo.major_key;
     }
 
     /// Display the board as ASCII art.
@@ -2124,29 +2148,41 @@ mod tests {
     }
 
     /// Recompute the four auxiliary Zobrist keys (pawn_hash, non_pawn_key,
-    /// from the current piece/color bitboards. Mirrors the logic in `set_fen`
-    /// at the "Compute per-color" block. Used by fuzzers to verify
-    /// incremental updates in put_piece / remove_piece / move_piece stay
-    /// coherent.
-    fn recompute_aux_keys(b: &Board) -> (u64, [u64; 2]) {
+    /// minor_key, major_key) from the current piece/color bitboards. Mirrors
+    /// the logic in `set_fen` at the "Compute per-color" block. Used by
+    /// fuzzers to verify incremental updates in put_piece / remove_piece /
+    /// move_piece stay coherent.
+    fn recompute_aux_keys(b: &Board) -> (u64, [u64; 2], u64, u64) {
         let mut pawn = 0u64;
         let mut np = [0u64; 2];
+        let mut minor = 0u64;
+        let mut major = 0u64;
         for color in 0..2u8 {
             let mut pbb = b.pieces[PAWN as usize] & b.colors[color as usize];
             while pbb != 0 {
                 let sq = pop_lsb(&mut pbb) as u8;
                 pawn ^= piece_key(make_piece(color, PAWN), sq);
             }
-            for pt in [KNIGHT, BISHOP, ROOK, QUEEN] {
+            for pt in [KNIGHT, BISHOP, ROOK, QUEEN, KING] {
                 let mut bb = b.pieces[pt as usize] & b.colors[color as usize];
                 while bb != 0 {
                     let sq = pop_lsb(&mut bb) as u8;
                     let k = piece_key(make_piece(color, pt), sq);
-                    np[color as usize] ^= k;
+                    if pt == KING {
+                        minor ^= k;
+                        major ^= k;
+                    } else {
+                        np[color as usize] ^= k;
+                        if pt == KNIGHT || pt == BISHOP {
+                            minor ^= k;
+                        } else {
+                            major ^= k;
+                        }
+                    }
                 }
             }
         }
-        (pawn, np)
+        (pawn, np, minor, major)
     }
 
     /// Property-based fuzzer for the auxiliary Zobrist keys
@@ -2194,9 +2230,11 @@ mod tests {
 
                 let mut board = Board::from_fen(fen);
                 // Baseline invariant on starting position.
-                let (p, np) = recompute_aux_keys(&board);
+                let (p, np, mn, mj) = recompute_aux_keys(&board);
                 assert_eq!(board.pawn_hash, p, "start pawn_hash mismatch fen={}", fen);
                 assert_eq!(board.non_pawn_key, np, "start np mismatch fen={}", fen);
+                assert_eq!(board.minor_key, mn, "start minor_key mismatch fen={}", fen);
+                assert_eq!(board.major_key, mj, "start major_key mismatch fen={}", fen);
 
                 for ply in 0..PLIES {
                     let legal = generate_legal_moves(&board);
@@ -2205,18 +2243,25 @@ mod tests {
 
                     board.make_move(mv);
 
-                    let (p, np) = recompute_aux_keys(&board);
-                    if board.pawn_hash != p || board.non_pawn_key != np
+                    let (p, np, mn, mj) = recompute_aux_keys(&board);
+                    if board.pawn_hash != p
+                        || board.non_pawn_key != np
+                        || board.minor_key != mn
+                        || board.major_key != mj
                     {
                         panic!(
                             "aux key drift: fen_idx={} game={} ply={} move={} seed={:#x}\n\
                              pawn  incr={:#x} fresh={:#x}\n\
                              np    incr=[{:#x},{:#x}] fresh=[{:#x},{:#x}]\n\
+                             minor incr={:#x} fresh={:#x}\n\
+                             major incr={:#x} fresh={:#x}\n\
                              fen={}",
                             fen_idx, game, ply,
                             crate::types::move_to_uci(mv), seed,
                             board.pawn_hash, p,
                             board.non_pawn_key[0], board.non_pawn_key[1], np[0], np[1],
+                            board.minor_key, mn,
+                            board.major_key, mj,
                             board.to_fen(),
                         );
                     }
@@ -2263,6 +2308,8 @@ mod tests {
                 let orig_fen = board.to_fen();
                 let orig_pawn = board.pawn_hash;
                 let orig_np = board.non_pawn_key;
+                let orig_minor = board.minor_key;
+                let orig_major = board.major_key;
 
                 // Track whether each op was null (true) or regular (false)
                 // so we unmake with the right function.
@@ -2300,6 +2347,8 @@ mod tests {
                 assert_eq!(board.hash, orig_hash);
                 assert_eq!(board.pawn_hash, orig_pawn);
                 assert_eq!(board.non_pawn_key, orig_np);
+                assert_eq!(board.minor_key, orig_minor);
+                assert_eq!(board.major_key, orig_major);
             }
         }
     }
@@ -2352,6 +2401,8 @@ mod tests {
                 let orig_hash = board.hash;
                 let orig_pawn = board.pawn_hash;
                 let orig_np = board.non_pawn_key;
+                let orig_minor = board.minor_key;
+                let orig_major = board.major_key;
                 let orig_mailbox = board.mailbox;
                 let orig_pieces = board.pieces;
                 let orig_colors = board.colors;
@@ -2381,6 +2432,8 @@ mod tests {
                     board.hash != orig_hash
                     || board.pawn_hash != orig_pawn
                     || board.non_pawn_key != orig_np
+                    || board.minor_key != orig_minor
+                    || board.major_key != orig_major
                     || board.mailbox != orig_mailbox
                     || board.pieces != orig_pieces
                     || board.colors != orig_colors
