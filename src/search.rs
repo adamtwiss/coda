@@ -5649,6 +5649,15 @@ macro_rules! trace_node {
     };
 }
 
+/// True when a TT entry carries an actual search bound (main search `depth >= 0`
+/// or quiescence `depth == -1`) rather than an eval-only cache stub (`depth == -2`,
+/// sentinel `score == -INFINITY`). Any reader inspecting `tt_entry.score` must
+/// require this so eval-only stubs do not masquerade as real upper bounds.
+#[inline]
+fn tt_has_search_bound(entry: &TTEntry) -> bool {
+    entry.hit && entry.flag != TT_FLAG_NONE && entry.depth >= -1
+}
+
 /// Negamax alpha-beta search.
 /// Main negamax search with all pruning, extensions, and reductions.
 fn negamax(
@@ -6627,7 +6636,9 @@ fn negamax(
     let probcut_min_depth_10x = tp(&PROBCUT_MIN_DEPTH_10X)
         + (tp(&PROBCUT_ROOT_MIN_DEPTH_10X) * probcut_fade_num) / probcut_fade_span;
     let probcut_min_depth = (probcut_min_depth_10x + 5) / 10;
-    let probcut_tt_noshot = if tt_hit && tt_entry.depth >= depth - tp(&PROBCUT_TT_DEPTH_SLACK) {
+    let probcut_tt_noshot = if tt_has_search_bound(&tt_entry)
+        && tt_entry.depth >= depth - tp(&PROBCUT_TT_DEPTH_SLACK)
+    {
         let adj_score = score_from_tt(tt_entry.score, ply, board.halfmove);
         (tt_entry.flag == TT_FLAG_UPPER || tt_entry.flag == TT_FLAG_EXACT)
             && adj_score < probcut_beta
@@ -7432,7 +7443,9 @@ let singular_beta = tt_score_local - depth;
                 }
 
                 // LMR correction: TT bound already below alpha.
-                if tt_hit && tt_entry.flag != TT_FLAG_NONE {
+                // Exclude eval-only stubs (depth == -2, sentinel score -INFINITY),
+                // whose sentinel score would otherwise always satisfy <= alpha.
+                if tt_has_search_bound(&tt_entry) {
                     let tt_score_node = score_from_tt(tt_entry.score, ply, board.halfmove);
                     // TT already says this node can't beat alpha.
                     if tt_score_node <= alpha {
@@ -7607,8 +7620,8 @@ let singular_beta = tt_score_local - depth;
                     }
 
                     // TT-says-below-alpha term, applied to noisy moves
-                    // too. Same tunables as the quiet block.
-                    if tt_hit && tt_entry.flag != TT_FLAG_NONE {
+                    // too. Same tunables and eval-stub guard as the quiet block.
+                    if tt_has_search_bound(&tt_entry) {
                         let tt_score_node = score_from_tt(tt_entry.score, ply, board.halfmove);
                         if tt_score_node <= alpha {
                             reduction += clock_blend(info.root_depth, tp(&LMR_TTALPHA_CENTI), tp(&LMR_TTALPHA_SHALLOW_CENTI));
@@ -8599,7 +8612,9 @@ fn quiescence_with_depth(
     // without this, an inflated near-50mr TT lower bound replaces
     // stand_pat and triggers the `best_score >= beta` return below —
     // bypassing the gate that exists for exactly this case.
-    if tt_hit && tt_halfmove_ok(score_from_tt(tt_entry.score, ply, board.halfmove), board.halfmove) {
+    if tt_has_search_bound(&tt_entry)
+        && tt_halfmove_ok(score_from_tt(tt_entry.score, ply, board.halfmove), board.halfmove)
+    {
         // 50mr downgrade applies here too. A downgraded mate becomes a
         // TB-band value and is still filtered by !is_decisive below; a
         // downgraded TB score becomes the highest non-decisive value and
@@ -10662,5 +10677,29 @@ mod tests {
         capped.ph_fl_on_root_fail_low();
         assert_eq!(capped.ponderhit_soft.load(Ordering::Relaxed), abs);
         assert_eq!(capped.ponderhit_time.load(Ordering::Relaxed), abs);
+    }
+
+    #[test]
+    fn tt_has_search_bound_rejects_eval_only_stubs() {
+        let tt = TT::new(1);
+        let h = 0x1234_5678_9ABC_DEF0u64;
+        // Eval-only stub (depth -2, sentinel score -INFINITY, UPPER)
+        tt.store(h, -2, -INFINITY, TT_FLAG_UPPER, NO_MOVE, 42, false);
+        let stub = tt.probe(h);
+        assert!(stub.hit);
+        assert_eq!(stub.depth, -2);
+        assert!(!tt_has_search_bound(&stub), "eval-only stub must not count as a search bound");
+
+        // QS bound (depth -1) and main bound (depth 1) must be accepted.
+        let h_qs = h ^ 1;
+        tt.store(h_qs, -1, 50, TT_FLAG_LOWER, NO_MOVE, 42, false);
+        assert!(tt_has_search_bound(&tt.probe(h_qs)));
+
+        let h_main = h ^ 2;
+        tt.store(h_main, 1, 50, TT_FLAG_EXACT, NO_MOVE, 42, true);
+        assert!(tt_has_search_bound(&tt.probe(h_main)));
+
+        // Miss is rejected.
+        assert!(!tt_has_search_bound(&TTEntry::miss()));
     }
 }
