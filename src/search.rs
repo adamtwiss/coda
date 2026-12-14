@@ -5744,30 +5744,6 @@ fn negamax(
     // Prefetch TT bucket early to hide memory latency
     info.tt.prefetch(board.hash);
 
-    // Threat-aware history indexing: upgrade from pawn-only to all-enemy-pieces.
-    // `enemy_attacks` keys the 4D main history slot (from_threatened, to_threatened);
-    // broader threat coverage → finer move-ordering distinctions.
-    // Cost: 8-12 extra magic lookups per node, only at non-QS non-TT-cut nodes.
-    let them_color = flip_color(board.side_to_move);
-    let enemy_attacks: u64 = board.attacks_by_color(them_color);
-
-    // Pawn-specific threat count kept separate: RFP margin adjustment and
-    // LMR_THREAT_DIV are tuned on the pawn-only scale.
-    let their_pawns = board.pieces[PAWN as usize] & board.colors[them_color as usize];
-    let enemy_pawn_attacks: u64 = if them_color == WHITE {
-        ((their_pawns & !0x0101010101010101u64) << 7) | ((their_pawns & !0x8080808080808080u64) << 9)
-    } else {
-        ((their_pawns & !0x8080808080808080u64) >> 7) | ((their_pawns & !0x0101010101010101u64) >> 9)
-    };
-    let our_non_pawns = board.colors[board.side_to_move as usize]
-        & !(board.pieces[PAWN as usize] | board.pieces[KING as usize]);
-    let has_pawn_threats = (enemy_pawn_attacks & our_non_pawns) != 0;
-    let threat_count = popcount(enemy_pawn_attacks & our_non_pawns) as i32;
-    // our_defenses signal for futility widener: count of our non-pawn
-    // pieces under any enemy attack (pawn OR piece). Widens margin in
-    // tactical positions. Uses existing enemy_attacks — no new bitboard.
-    let any_threat_count = popcount(enemy_attacks & our_non_pawns) as i32;
-
     // (PV length already cleared at function entry, before early returns.)
 
     // Track seldepth
@@ -6118,8 +6094,9 @@ fn negamax(
                             || is_promotion(tt_move);
                         if !tt_is_cap && tt_piece != NO_PIECE {
                             let bonus = history_bonus(depth);
+                            let tt_enemy_attacks = board.attacks_by_color(flip_color(board.side_to_move));
                             History::update_history(
-                                info.history.main_entry(move_from(tt_move), move_to(tt_move), enemy_attacks),
+                                info.history.main_entry(move_from(tt_move), move_to(tt_move), tt_enemy_attacks),
                                 bonus,
                             );
                         } else if tt_is_cap && tt_piece != NO_PIECE {
@@ -6331,19 +6308,21 @@ fn negamax(
         }
     }
 
-    // Null-move pruning
+    // Null-move pruning setup (cheap masks; full enemy_attacks is deferred
+    // until after Razoring and RFP so early cutoffs skip slider generation).
     let us = board.side_to_move;
+    let them_color = flip_color(us);
     let stm_non_pawn = board.colors[us as usize]
         & !(board.pieces[PAWN as usize] | board.pieces[KING as usize]);
     // Guard against consecutive null moves
     let prev_was_null = !board.undo_stack.is_empty()
         && board.undo_stack[board.undo_stack.len() - 1].mv == NO_MOVE;
-    // King-zone-pressure gate: skip NMP when enemy has many attackers
-    // on our king zone. A null move in an attacking position gives
-    // opponent an extra tempo at the worst moment.
-    let our_king_sq = board.king_sq(board.side_to_move);
-    let king_zone = crate::attacks::king_attacks(our_king_sq as u32) | (1u64 << our_king_sq);
-    let king_zone_pressure = popcount(enemy_attacks & king_zone) as i32;
+
+    // Pawn-only threat bitboard (two shifts): needed by RFP below and reused
+    // by `attacks_by_color_with_pawns` and LMR if the node survives RFP.
+    let their_pawns = board.pieces[PAWN as usize] & board.colors[them_color as usize];
+    let enemy_pawn_attacks: u64 = crate::setwise::pawn_attacks_setwise(their_pawns, them_color);
+    let has_pawn_threats = (enemy_pawn_attacks & stm_non_pawn) != 0;
 
     // RFP runs BEFORE NMP (consensus order: SF/Obsidian/Berserk all
     // run the free static prune first, so the null search only sees nodes
@@ -6490,6 +6469,15 @@ fn negamax(
         }
     }
 
+
+    // Full enemy attack map, deferred past TB, cuckoo, TT, Razoring, and RFP
+    // cutoffs. Reuses `enemy_pawn_attacks` computed above.
+    let enemy_attacks: u64 = board.attacks_by_color_with_pawns(them_color, enemy_pawn_attacks);
+    let threat_count = popcount(enemy_pawn_attacks & stm_non_pawn) as i32;
+    let any_threat_count = popcount(enemy_attacks & stm_non_pawn) as i32;
+    let our_king_sq = board.king_sq(us);
+    let king_zone = crate::attacks::king_attacks(our_king_sq as u32) | (1u64 << our_king_sq);
+    let king_zone_pressure = popcount(enemy_attacks & king_zone) as i32;
 
     let nmp_threat_margin =
         (king_zone_pressure - (tp10(&NMP_KING_ZONE_MAX_10X) - 1)).max(0) * 64
