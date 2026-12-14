@@ -6369,12 +6369,6 @@ fn negamax(
         {
             info.stats.razor_attempts += 1;
             let v = quiescence(board, info, alpha, alpha + 1, ply);
-            // A stopped qsearch returns 0, which is not a fail-low; don't
-            // count or return it as a razor cut (same post-recursion stop
-            // check as ProbCut and NMP).
-            if info.stop.load(Ordering::Relaxed) {
-                return 0;
-            }
             // When alpha already represents a substantial advantage, a QS
             // result that only grazes it is weak evidence that no quiet move
             // can preserve that advantage. Search those marginal cases.
