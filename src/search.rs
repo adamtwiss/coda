@@ -6394,6 +6394,19 @@ fn negamax(
             }
             // Widen margin when opponent pawns attack our pieces (Minic/Berserk pattern)
             if has_pawn_threats { margin += margin / 3; }
+            // Opponent improving: the parent's static eval (opponent's view)
+            // plus ours is negative, i.e. our position is worse than it looked
+            // one ply up, so the opponent's last move gained. Demand the
+            // not-improving margin's extra confidence on top: the per-depth
+            // step is the gap between Coda's own two RFP margin tunables, so no
+            // new constant. Skipped when the parent was in check (its slot
+            // holds the -INFINITY sentinel).
+            if ply_u >= 1 {
+                let parent_eval = info.static_evals[ply_u - 1];
+                if parent_eval > -INFINITY + 1 && parent_eval + static_eval < 0 {
+                    margin += depth * (tp(&RFP_MARGIN_NOIMP) - tp(&RFP_MARGIN_IMP)).max(0);
+                }
+            }
             // No qsearch confirmation of the cut: qsearch stands pat on this
             // same corrected eval, already above beta, so it can never refute
             // one (0 of 1.36M in warm-TT games). A real confirmation must search.
