@@ -130,9 +130,20 @@ fn write_game_entry<W: std::io::Write>(
 ) -> Option<TrainingDataEntry> {
     let board = Board::from_fen(fen);
     let mv = find_move_by_uci(&board, uci)?;
+    // Use the chained position only if it IS this row's position. The caller
+    // chains on ply alone, so a new game whose first row happens to carry the
+    // ply after the previous game's last row would otherwise be written as a
+    // continuation of the old game, and so would every later row of it.
+    // Placement, side to move and castling must agree; the EP field is left
+    // out because the two FEN writers differ on when they print it.
+    let same_position = |p: &SfPosition| {
+        p.fen().ok().is_some_and(|pf| {
+            pf.split_whitespace().take(3).eq(fen.split_whitespace().take(3))
+        })
+    };
     let pos = match chained_pos {
-        Some(p) => p,
-        None => SfPosition::from_fen(fen).ok()?,
+        Some(p) if same_position(&p) => p,
+        _ => SfPosition::from_fen(fen).ok()?,
     };
     let sf_move = make_sf_move(&pos, mv, &board)?;
     let entry = TrainingDataEntry {
@@ -576,7 +587,10 @@ pub fn run_datagen(config: &DatagenConfig) {
                     println!("Progress: {}/{} games, {} positions ({:.0} pos/s)",
                         g, total, p, p as f64 / elapsed);
                 }
-                if g >= total { break; }
+                // Also stop once every worker has exited: one that failed to
+                // load its net or panicked never reaches its game count, and
+                // waiting on `total` alone then spun here forever.
+                if g >= total || handles.iter().all(|h| h.is_finished()) { break; }
             }
             for h in handles { h.join().expect("Worker panicked"); }
         }
@@ -713,9 +727,10 @@ fn play_one_game(info: &mut SearchInfo, rng: &mut SimpleRng, depth: i32, blunder
         // Store the ACTUALLY PLAYED move (not best_move) so pos.after_move(mv)
         // matches the next entry's position — required for binpack chain compression.
         // Score is still from search (best_move's score). Filtering done at training time.
-        entries.push((board.clone(), mv, score.clamp(-32000, 32000) as i16, ply));
-
+        // Check before recording: a NO_MOVE entry has no move to encode and
+        // would break the chain the writer builds from after_move.
         if mv == NO_MOVE { break; }
+        entries.push((board.clone(), mv, score.clamp(-32000, 32000) as i16, ply));
         board.make_move(mv);
         ply += 1;
     }
@@ -818,6 +833,10 @@ fn material_worker(
             }
 
             if !is_valid_position(&modified) { continue; }
+            // remove_piece and the castling/EP edits above do not maintain the
+            // Zobrist and pawn hashes; rebuild the board from its FEN so the
+            // search (TT, repetition, corrhist) sees consistent keys.
+            let mut modified = Board::from_fen(&modified.to_fen());
 
             let limits = SearchLimits { depth, fixed_depth: true, ..SearchLimits::default() };
             reset_material_position_state(&mut info);
@@ -866,7 +885,15 @@ fn is_repetition(board: &Board) -> bool {
 fn is_valid_position(board: &Board) -> bool {
     let wk = board.pieces[KING as usize] & board.colors[WHITE as usize];
     let bk = board.pieces[KING as usize] & board.colors[BLACK as usize];
-    wk != 0 && bk != 0 && wk.count_ones() == 1 && bk.count_ones() == 1
+    if !(wk != 0 && bk != 0 && wk.count_ones() == 1 && bk.count_ones() == 1) {
+        return false;
+    }
+    // Removing a piece can uncover an attack on the king of the side NOT to
+    // move, which no legal game reaches (the side to move could capture it).
+    let them = board.side_to_move ^ 1;
+    let their_king = if them == WHITE { wk } else { bk };
+    let occ = board.colors[WHITE as usize] | board.colors[BLACK as usize];
+    board.attackers_to(their_king.trailing_zeros(), occ) & board.colors[board.side_to_move as usize] == 0
 }
 
 struct SimpleRng { state: u64 }
