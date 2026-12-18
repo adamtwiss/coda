@@ -3730,6 +3730,14 @@ fn select_smp_candidate(cands: &[SmpCandidate], allow_helper: bool) -> Option<us
             if score > best_score {
                 best = i;
             }
+        } else if best_score <= -MATE_IN_MAX_PLY {
+            // The current pick is getting mated: any higher score is better,
+            // a longer mate or a line that is not lost at all. The branch
+            // below excludes mated candidates, so without this a mated first
+            // candidate could never be replaced by one that resists longer.
+            if score > best_score {
+                best = i;
+            }
         } else if score >= MATE_IN_MAX_PLY
             || (score > -MATE_IN_MAX_PLY
                 && (vote_of(mv) > vote_of(best_move)
@@ -9579,6 +9587,20 @@ mod tests {
 
         assert_eq!(select_smp_candidate(&cands, false), Some(0));
         assert_ne!(select_smp_candidate(&cands, true), Some(0));
+    }
+
+    /// When every thread is getting mated, pick the line that resists longest.
+    #[test]
+    fn smp_selection_prefers_longest_mated_line() {
+        let c = |mv: Move, score: i32, is_main: bool| SmpCandidate {
+            mv, score, depth: 10, sel_depth: 12, ponder: NO_MOVE, is_main,
+        };
+        let cands = [
+            c(make_move(4, 12, FLAG_NONE), -MATE_SCORE + 3, true),
+            c(make_move(4, 5, FLAG_NONE), -MATE_SCORE + 9, false),
+            c(make_move(4, 3, FLAG_NONE), -MATE_SCORE + 7, false),
+        ];
+        assert_eq!(select_smp_candidate(&cands, true), Some(1));
     }
 
     #[test]
