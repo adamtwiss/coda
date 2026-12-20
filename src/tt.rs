@@ -543,17 +543,24 @@ impl TT {
                 return;
             }
             // Same key: replace unless the stored entry is much deeper, from
-            // the same generation, and the new one is not exact.
+            // the same generation, and the new one is not exact. Never let a
+            // QS (-1) or eval-only stub (-2) overwrite a same-generation
+            // main-search entry (slot_depth >= 0): main search covers quiet
+            // moves, whereas QS is capture-only.
             let slot_depth = unpack_depth(slot_data);
             let slot_gen = unpack_generation(slot_data);
             let flag_is_exact = flag == TT_FLAG_EXACT;
-            if depth > slot_depth - 4 || gen != slot_gen || flag_is_exact {
+            let qs_over_main = depth < 0 && slot_depth >= 0 && gen == slot_gen;
+            if !qs_over_main && (depth > slot_depth - 4 || gen != slot_gen || flag_is_exact) {
                 let effective_move = if best_move == NO_MOVE {
                     unpack_move(slot_data)
                 } else {
                     best_move
                 };
-                let stored_data = pack_data(effective_move, flag, static_eval, score, depth, gen, is_pv);
+                // Sticky PV flag: once a position has been on a PV, preserve
+                // its tt_pv bit across same-key overwrites.
+                let effective_pv = is_pv || unpack_tt_pv(slot_data);
+                let stored_data = pack_data(effective_move, flag, static_eval, score, depth, gen, effective_pv);
                 let stored_key = key_upper ^ (stored_data as u32);
                 bucket.data[special].store(stored_data, Ordering::Release);
                 bucket.keys[special].store(stored_key, Ordering::Release);
@@ -1090,6 +1097,30 @@ mod tests {
         // Depth 19 > 20-4 = 16, so overwrite allowed.
         assert_eq!(e2.depth, 19);
         assert_eq!(e2.score, 999);
+    }
+
+    #[test]
+    fn tt_store_preserves_pv_and_protects_main_from_qs() {
+        let tt = TT::new(4);
+        let h = mk_hash(77);
+        // Depth-1 main-search entry marked tt_pv=true.
+        tt.store(h, 1, 120, TT_FLAG_EXACT, 0x123, 80, true);
+        // Same-gen QS (-1) and eval stub (-2) must NOT overwrite depth >= 0.
+        tt.store(h, -1, -50, TT_FLAG_UPPER, 0x456, 80, false);
+        tt.store(h, -2, -30000, TT_FLAG_UPPER, 0, 80, false);
+        let e = tt.probe(h);
+        assert!(e.hit);
+        assert_eq!(e.depth, 1);
+        assert_eq!(e.score, 120);
+        assert_eq!(e.flag, TT_FLAG_EXACT);
+        assert!(e.tt_pv);
+
+        // A deeper non-PV main overwrite must preserve sticky tt_pv=true.
+        tt.store(h, 3, 150, TT_FLAG_LOWER, 0x789, 80, false);
+        let e2 = tt.probe(h);
+        assert!(e2.hit);
+        assert_eq!(e2.depth, 3);
+        assert!(e2.tt_pv, "sticky tt_pv must survive non-PV overwrite");
     }
 
     /// A refused same-gen shallow write whose bound is disjoint from the deep

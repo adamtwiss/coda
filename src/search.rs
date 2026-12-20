@@ -8401,6 +8401,7 @@ fn quiescence_with_depth(
     let tt_move = if tt_entry.hit { tt_entry.best_move } else { NO_MOVE };
 
     let tt_hit = tt_entry.hit;
+    let qs_tt_pv = qs_pv_node || (tt_hit && tt_entry.tt_pv);
     let tt_cur_gen = info.tt.current_generation();
     info.stats.tt_probes += 1;
     if tt_hit {
@@ -8565,7 +8566,7 @@ fn quiescence_with_depth(
             TT_FLAG_UPPER
         };
         if FEAT_TT_STORE.load(Ordering::Relaxed) && !info.stop.load(Ordering::Relaxed) {
-            info.tt.store(board.hash, -1, store_score, flag, best_move, -INFINITY, false);
+            info.tt.store(board.hash, -1, store_score, flag, best_move, -INFINITY, qs_tt_pv);
         }
         return best_score;
     }
@@ -8653,7 +8654,7 @@ fn quiescence_with_depth(
             && !info.stop.load(Ordering::Relaxed)
         {
             info.tt.store(board.hash, -1, score_to_tt(best_score, ply),
-                TT_FLAG_LOWER, NO_MOVE, raw_stand_pat, false);
+                TT_FLAG_LOWER, NO_MOVE, raw_stand_pat, qs_tt_pv);
         }
         // QS beta blending, applied regardless of node type — none of the 6
         // reference engines gates this on non-PV.
@@ -8808,7 +8809,7 @@ fn quiescence_with_depth(
         // Store the halfmove-INDEPENDENT value so later probes at a
         // different halfmove get a correct scale — see the doc comment
         // in `SearchInfo::eval`.
-        info.tt.store(board.hash, -1, store_score, flag, best_move, raw_stand_pat, false);
+        info.tt.store(board.hash, -1, store_score, flag, best_move, raw_stand_pat, qs_tt_pv);
     }
 
     // QS beta blending, regardless of node type (see the stand-pat exit).
