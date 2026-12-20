@@ -87,6 +87,14 @@ impl MoveList {
         self.moves[i].write(mv);
     }
 
+    /// Write directly to slot `i < MAX_MOVES` (used by MovePicker to store
+    /// partitioned bad captures at the tail `[bad_start..MAX_MOVES]`).
+    #[inline(always)]
+    pub fn set_slot(&mut self, i: usize, mv: Move) {
+        debug_assert!(i < MAX_MOVES, "MoveList::set_slot out of bounds: {}", i);
+        self.moves[i].write(mv);
+    }
+
     /// Swap two slots — used by MovePicker's selection-sort partial pass.
     /// Both indices must be `< len` (debug-asserted).
     #[inline(always)]

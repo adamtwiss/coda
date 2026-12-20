@@ -265,55 +265,50 @@ pub struct MovePicker {
     tt_move: Move,
     // Pointer to the History struct (lives for the duration of search)
     history: *const History,
-    // Continuation history sub-table pointers at plies 1, 2, 4, 6 back.
-    // cont_hist_subs[0] = ply-1 (3x weight), [1] = ply-2 (3x), [2] = ply-4 (1x), [3] = ply-6 (1x)
-    cont_hist_subs: [Option<*const [[std::sync::atomic::AtomicI16; 64]; 13]>; 4],
+    // Deferred continuation-history lookup context (resolved only when
+    // quiets or evasions are actually scored, skipping work on TT/good-capture cutoffs).
+    cont: *const ContHist,
+    moved_piece_stack: *const u8,
+    moved_to_stack: *const u8,
+    stack_len: usize,
+    ply: usize,
     pawn_hist_ptr: Option<*const [[i16; 64]; 13]>,
-    // Main moves list and scores.
+    // Main moves list and scores. Bad captures are packed into the tail
+    // `[bad_start..MAX_MOVES]` in forward generation order, halving MovePicker's
+    // stack footprint (~3.24 KB -> ~1.65 KB).
     moves: MoveList,
-    /// Scores parallel to `moves`. `[MaybeUninit<i32>; 256]` rather than
-    /// `[i32; 256]` to skip the 1KB zero-init per picker construction —
-    /// same memset-skip pattern as `MoveList` (movegen.rs). Invariant:
-    /// every `moves.push(m)` in the generate/restore paths is paired with
-    /// a `scores[idx].write(..)` for the same index, so slots
-    /// `[0..moves.len)` are always initialized before `pick_best` reads
-    /// them, and reads never go beyond `moves.len`.
     scores: [std::mem::MaybeUninit<i32>; 256],
     index: usize,
-    /// Bad captures saved from the good/bad partition. Same
-    /// writes-before-reads invariant: `generate_and_score_captures`
-    /// writes slot `bad_len` of both arrays before incrementing
-    /// `bad_len`, and `restore_bad_captures` only reads `[0..bad_len)`.
-    bad_moves: [std::mem::MaybeUninit<Move>; 256],
-    bad_scores: [std::mem::MaybeUninit<i32>; 256],
-    bad_len: usize,
+    bad_start: usize,
     pub skip_quiet: bool,
-    /// QS mode (SF QCAPTURE shape): skip the SEE partition entirely — every
-    /// capture goes to the single picking stage ordered by MVV+captHist, and
-    /// the caller's per-move SEE gate is the only exchange evaluation. The
-    /// main search keeps the partition (its bad-capture stage is load-bearing
-    /// for move_count/LMR interactions); QS's is not, since QS filters
-    /// SEE-bad moves anyway.
-    no_see_partition: bool,
     threats: Threats, // enemy attack bitboard for threat-aware history
-    // B1: our own pieces blocking a slider's attack on an enemy piece.
-    // Moving one of these creates a discovered attack.
-    // Evasion support
     checkers: Bitboard,
     pinned: Bitboard,
     // NMP threat square (-1 = none)
     pub threat_sq: i32,
-    // Checking squares: from which squares does each piece type give direct check?
-    // Indexed by piece type (0=PAWN..5=KING). Computed once per node.
-    checking_sqs: [Bitboard; 6],
 }
 
 impl MovePicker {
+    /// Resolve continuation-history sub-table pointers at plies 1, 2, 4, 6 back.
+    #[inline]
+    fn resolve_cont_hist_subs(&self) -> [Option<*const [[std::sync::atomic::AtomicI16; 64]; 13]>; 4] {
+        let mut subs: [Option<*const [[std::sync::atomic::AtomicI16; 64]; 13]>; 4] = [None; 4];
+        let offsets = [1usize, 2, 4, 6];
+        let cont = unsafe { &*self.cont };
+        for (i, &off) in offsets.iter().enumerate() {
+            if self.ply >= off && self.ply - off < self.stack_len {
+                let idx = self.ply - off;
+                let prior_piece = unsafe { *self.moved_piece_stack.add(idx) } as usize;
+                let prior_to = unsafe { *self.moved_to_stack.add(idx) } as usize;
+                if prior_piece > 0 && prior_piece < CONT_PLANES && prior_to < 64 {
+                    subs[i] = Some(&cont.t[prior_piece][prior_to] as *const [[std::sync::atomic::AtomicI16; 64]; 13]);
+                }
+            }
+        }
+        subs
+    }
+
     /// Create a new MovePicker for main search (non-evasion).
-    /// Initialize for main search.
-    ///
-    /// `checkers`/`pinned` are passed in (search already computes both per
-    /// node) instead of recomputed here — consistent with `new_evasion`.
     pub fn new(
         _board: &Board,
         tt_move: Move,
@@ -328,94 +323,31 @@ impl MovePicker {
         moved_piece_stack: &[u8],
         moved_to_stack: &[u8],
     ) -> Self {
-        // Get continuation history sub-table pointers at plies 1, 2, 4, 6 back.
-        // Uses moved_piece_stack for correct piece lookup (avoids stale board.piece_at).
-        // Upper-bound guard: callers (search + qsearch) should clamp ply but
-        // we defend here too — indexing out of range panics the search thread.
-        let mut cont_hist_subs: [Option<*const [[std::sync::atomic::AtomicI16; 64]; 13]>; 4] = [None; 4];
-        let offsets = [1usize, 2, 4, 6];
-        for (i, &off) in offsets.iter().enumerate() {
-            if ply >= off && ply - off < moved_piece_stack.len() && ply - off < moved_to_stack.len() {
-                let prior_piece = moved_piece_stack[ply - off] as usize;
-                let prior_to = moved_to_stack[ply - off] as usize;
-                if prior_piece > 0 && prior_piece < CONT_PLANES && prior_to < 64 {
-                    cont_hist_subs[i] = Some(&cont.t[prior_piece][prior_to] as *const [[std::sync::atomic::AtomicI16; 64]; 13]);
-                }
-            }
-        }
-
         let pawn_hist_ptr = pawn_hist.map(|ph| ph as *const [[i16; 64]; 13]);
 
         MovePicker {
             stage: Stage::TTMove,
             tt_move,
             history: history as *const History,
-            cont_hist_subs,
+            cont: cont as *const ContHist,
+            moved_piece_stack: moved_piece_stack.as_ptr(),
+            moved_to_stack: moved_to_stack.as_ptr(),
+            stack_len: moved_piece_stack.len().min(moved_to_stack.len()),
+            ply,
             pawn_hist_ptr,
             moves: MoveList::new(),
-            // SAFETY: `[MaybeUninit<_>; N]::uninit().assume_init()` is sound —
-            // each slot is itself a `MaybeUninit`, which has no validity
-            // invariants. Reads are gated by the writes-before-reads
-            // invariants documented on the field declarations.
             scores: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
             index: 0,
-            bad_moves: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
-            bad_scores: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
-            bad_len: 0,
+            bad_start: crate::movegen::MAX_MOVES,
             skip_quiet: false,
-            no_see_partition: false,
             threats,
             checkers,
             pinned,
             threat_sq: -1,
-            // Deferred: computed once at the start of
-            // generate_and_score_quiets — only quiet scoring consumes it,
-            // so nodes that cut off before the quiet stage never pay the
-            // 4 attack computations.
-            checking_sqs: [0; 6],
-        }
-    }
-
-    /// Create a MovePicker for quiescence search (captures only).
-    pub fn new_quiescence(
-        tt_move: Move,
-        history: &History,
-        _cont: &ContHist,
-        // Passed in (QS already computes both per node) instead of
-        // recomputed here — consistent with MovePicker::new / new_evasion.
-        checkers: Bitboard,
-        pinned: Bitboard,
-    ) -> Self {
-        MovePicker {
-            stage: Stage::TTMove,
-            tt_move,
-            history: history as *const History,
-            cont_hist_subs: [None; 4],
-            pawn_hist_ptr: None,
-            moves: MoveList::new(),
-            // SAFETY: see MovePicker::new — uninit MaybeUninit arrays are
-            // sound; reads gated by writes-before-reads field invariants.
-            scores: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
-            index: 0,
-            bad_moves: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
-            bad_scores: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
-            bad_len: 0,
-            skip_quiet: true,
-            no_see_partition: true,
-            threats: 0,
-            // Real pin/check masks so the TTMove-stage is_legal check works.
-            // These must not be hardcoded to 0: with pinned=0, is_legal cannot
-            // reject pinned-piece TT moves in QS.
-            checkers,
-            pinned,
-            threat_sq: -1,
-            checking_sqs: [0; 6], // not used in QS
         }
     }
 
     /// Create a MovePicker for evasion mode (when in check).
-    /// Initialize for evasion generation.
-    /// Evasion moves are generated by the dedicated legal evasion generator.
     pub fn new_evasion(
         tt_move: Move,
         ply: usize,
@@ -429,50 +361,27 @@ impl MovePicker {
         moved_piece_stack: &[u8],
         moved_to_stack: &[u8],
     ) -> Self {
-        // Build cont-hist pointers for evasion (same as main picker).
-        // Also guard the upper bound: qsearch can deepen past MAX_PLY via
-        // evasion chains, and the caller's clamp might be missed — indexing
-        // moved_piece_stack with ply >= len panics the search thread.
-        let mut cont_hist_subs: [Option<*const [[std::sync::atomic::AtomicI16; 64]; 13]>; 4] = [None; 4];
-        let offsets = [1usize, 2, 4, 6];
-        for (i, &off) in offsets.iter().enumerate() {
-            if ply >= off && ply - off < moved_piece_stack.len() && ply - off < moved_to_stack.len() {
-                let prior_piece = moved_piece_stack[ply - off] as usize;
-                let prior_to = moved_to_stack[ply - off] as usize;
-                if prior_piece > 0 && prior_piece < CONT_PLANES && prior_to < 64 {
-                    cont_hist_subs[i] = Some(&cont.t[prior_piece][prior_to] as *const [[std::sync::atomic::AtomicI16; 64]; 13]);
-                }
-            }
-        }
-
         let pawn_hist_ptr = pawn_hist.map(|ph| ph as *const [[i16; 64]; 13]);
 
         MovePicker {
             stage: Stage::EvasionTTMove,
             tt_move,
             history: history as *const History,
-            cont_hist_subs,
+            cont: cont as *const ContHist,
+            moved_piece_stack: moved_piece_stack.as_ptr(),
+            moved_to_stack: moved_to_stack.as_ptr(),
+            stack_len: moved_piece_stack.len().min(moved_to_stack.len()),
+            ply,
             pawn_hist_ptr,
             moves: MoveList::new(),
-            // SAFETY: see MovePicker::new — uninit MaybeUninit arrays are
-            // sound; reads gated by writes-before-reads field invariants.
             scores: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
             index: 0,
-            bad_moves: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
-            bad_scores: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
-            bad_len: 0,
+            bad_start: crate::movegen::MAX_MOVES,
             skip_quiet: false,
-            no_see_partition: false,
-            // Evasion history READS must use the same enemy_attacks key as
-            // beta-cutoff WRITES. Hardcoding this to 0 hashes into a different
-            // 4D history slot than the writes, making history written from
-            // in-check cutoffs invisible to in-check reads. SF keeps reads and
-            // writes symmetric.
             threats,
             checkers,
             pinned,
             threat_sq: -1,
-            checking_sqs: [0; 6], // not used in evasions
         }
     }
 
@@ -587,17 +496,20 @@ impl MovePicker {
     }
 
     /// Generate all captures, partition into good (SEE >= 0) and bad (SEE < 0).
-    /// Generate and score captures. TT move is filtered out.
+    /// Bad captures are staged in a leaf-local buffer and copied into the tail
+    /// `[bad_start..MAX_MOVES]` in exact forward generation order so MovePicker's
+    /// persistent frame does not carry separate bad-capture arrays across recursion.
+    #[inline(never)]
     fn generate_and_score_captures(&mut self, board: &Board) {
-        // Generate straight into the picker's own list, then compact it in
-        // place: kept moves are rewritten at `kept <= i`, so every read of
-        // slot i happens before any write could reach it, and the surviving
-        // order is exactly the generation order.
         self.moves.clear();
         generate_captures_into(board, &mut self.moves);
         let generated = self.moves.len;
         let mut kept = 0usize;
-        self.bad_len = 0;
+        let mut bad_moves: [std::mem::MaybeUninit<Move>; 256] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut bad_scores: [std::mem::MaybeUninit<i32>; 256] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut bad_len = 0usize;
 
         let history = unsafe { &*self.history };
         let see_hist_scale = crate::search::CAPT_SEE_HIST_SCALE.load(std::sync::atomic::Ordering::Relaxed);
@@ -607,69 +519,41 @@ impl MovePicker {
             if m == self.tt_move {
                 continue;
             }
-            // Dynamic SEE threshold: captures with strong history get a more
-            // forgiving threshold, captures with poor history a stricter one.
-            // Use captHist only (not MVV) to avoid inflation.
             let capt_hist = capt_hist_score_static(board, history, m);
-            // In flat QS ordering, history also helps decide which captures
-            // survive the searched-move budget. Give it 1.25x weight here as
-            // the midpoint between trunk and the neutral 1.5x probe (#3379).
-            // Main-search capture ordering remains unchanged.
-            let hist_score = if self.no_see_partition {
-                capt_hist * 5 / 4
-            } else {
-                capt_hist
-            };
-            let cap_score = mvv_lva(board, m) + hist_score;
-            if self.no_see_partition {
-                // SF QCAPTURE shape: no SEE here at all. Order by score; the
-                // caller's gate does the one exchange evaluation per move.
-                self.moves.set(kept, m);
-                self.scores[kept].write(cap_score);
-                kept += 1;
-                continue;
-            }
-            // capt_hist lives in ±MAX_HISTORY (gravity update), so a
-            // saturated entry moves the bar by exactly CAPT_SEE_HIST_SCALE.
+            let cap_score = mvv_lva(board, m) + capt_hist;
             let see_threshold = -capt_hist * see_hist_scale / MAX_HISTORY;
             if !see_ge(board, m, see_threshold) {
-                // Bad capture. The 256 cap must stay generous: a smaller one
-                // silently drops moves in pathological tactical positions
-                // (multiple queens and rooks with many captures available).
-                if self.bad_len < 256 {
-                    // Write slot bad_len before incrementing — upholds the
-                    // [0..bad_len) initialized invariant.
-                    self.bad_moves[self.bad_len].write(m);
-                    self.bad_scores[self.bad_len].write(cap_score);
-                    self.bad_len += 1;
+                if bad_len < 256 {
+                    bad_moves[bad_len].write(m);
+                    bad_scores[bad_len].write(cap_score);
+                    bad_len += 1;
                 }
             } else {
-                // Good capture
                 self.moves.set(kept, m);
                 self.scores[kept].write(cap_score);
                 kept += 1;
             }
         }
+        let max_bad = crate::movegen::MAX_MOVES - kept;
+        let stored_bad = bad_len.min(max_bad);
+        let bad_start = crate::movegen::MAX_MOVES - stored_bad;
+        for j in 0..stored_bad {
+            self.moves.set_slot(bad_start + j, unsafe { bad_moves[j].assume_init() });
+            self.scores[bad_start + j].write(unsafe { bad_scores[j].assume_init() });
+        }
+        self.bad_start = bad_start;
         self.moves.len = kept;
         self.index = 0;
     }
 
     /// Generate and score quiets. TT move is filtered out.
     fn generate_and_score_quiets(&mut self, board: &Board) {
-        // Checking squares: from which squares does each piece type give
-        // direct check? Computed here (not in MovePicker::new) because only
-        // quiet scoring consumes it — nodes that cut off before the quiet
-        // stage never pay for the attack computations.
-        // Discovered-check candidates are computed alongside, for the same
-        // reason: once per picker, and only when quiets are scored.
         let mut dc_candidates: Bitboard = 0;
-        {
+        let checking_sqs: [Bitboard; 6] = {
             let opponent = if board.side_to_move == 0 { 1u8 } else { 0u8 };
             let their_king_bb = board.pieces[KING as usize] & board.colors[opponent as usize];
             if their_king_bb != 0 {
                 dc_candidates = board.discovered_check_candidates();
-            }
-            self.checking_sqs = if their_king_bb != 0 {
                 let their_king_sq = their_king_bb.trailing_zeros();
                 let occ = board.occupied();
                 let bishop = bishop_attacks(their_king_sq, occ);
@@ -684,15 +568,16 @@ impl MovePicker {
                 ]
             } else {
                 [0; 6]
-            };
-        }
+            }
+        };
 
-        // Generated straight into the picker's own list. The TT move (tried
-        // already) is removed up front, order-preserving, so the scoring loop
-        // below writes scores[i] for every slot with no compaction.
         self.moves.clear();
         generate_quiets_into(board, &mut self.moves);
         self.moves.remove(self.tt_move);
+        if self.moves.len > self.bad_start {
+            // Only reachable in synthetic >256 pseudo-legal-move positions.
+            self.bad_start = self.moves.len;
+        }
         let n = self.moves.len;
 
         let history = unsafe { &*self.history };
@@ -739,10 +624,10 @@ impl MovePicker {
         // either way.
         let threats = self.threats;
         let threat_sq = self.threat_sq;
-        let checking_sqs = self.checking_sqs;
         let main_4d = crate::search::FEAT_4D_HISTORY.load(Ordering::Relaxed);
+        let cont_hist_subs = self.resolve_cont_hist_subs();
         let cont_planes: [&[[std::sync::atomic::AtomicI16; 64]; 13]; 4] =
-            std::array::from_fn(|k| match self.cont_hist_subs[k] {
+            std::array::from_fn(|k| match cont_hist_subs[k] {
                 Some(sub_ptr) => unsafe { &*sub_ptr },
                 None => &ZERO_CONT_PLANE,
             });
@@ -886,6 +771,7 @@ impl MovePicker {
         let cm = crate::search::tp10(&crate::search::CONT_HIST_MULT_10X);
         let cont_weights = [cm, cm, 1i32, 1]; // ply-1, ply-2, ply-4, ply-6
         let pw = crate::search::tp10(&crate::search::PAWN_HIST_MULT_10X);
+        let cont_hist_subs = self.resolve_cont_hist_subs();
 
         for i in 0..n {
             let m = self.moves.get(i);
@@ -924,7 +810,7 @@ impl MovePicker {
                 if piece != NO_PIECE {
                     let gp = go_piece(piece);
                     for (i, &w) in cont_weights.iter().enumerate() {
-                        if let Some(sub_ptr) = self.cont_hist_subs[i] {
+                        if let Some(sub_ptr) = cont_hist_subs[i] {
                             let sub = unsafe { &*sub_ptr };
                             s += w * sub[gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32;
                         }
@@ -946,16 +832,11 @@ impl MovePicker {
         self.index = 0;
     }
 
-    /// Swap in the saved bad captures.
+    /// Point selection directly at the tail-stored bad captures `[bad_start..MAX_MOVES]`.
+    #[inline(always)]
     fn restore_bad_captures(&mut self) {
-        self.moves.clear();
-        for i in 0..self.bad_len {
-            // SAFETY: generate_and_score_captures wrote bad_moves[i] and
-            // bad_scores[i] for all i < bad_len before incrementing bad_len.
-            self.moves.push(unsafe { self.bad_moves[i].assume_init() });
-            self.scores[i].write(unsafe { self.bad_scores[i].assume_init() });
-        }
-        self.index = 0;
+        self.index = self.bad_start;
+        self.moves.len = crate::movegen::MAX_MOVES;
     }
 
     /// Abandon the remaining quiets and move straight to bad captures.
@@ -1240,6 +1121,115 @@ pub fn is_pseudo_legal(board: &Board, mv: Move) -> bool {
     }
 
     true
+}
+
+/// Lean capture-only picker for non-evasion quiescence search.
+/// Avoids MovePicker's continuation/pawn/quiet fields and stages while
+/// preserving exact TT-move legality check and MVV + 1.25× captHist ordering.
+pub struct QsCapturePicker {
+    stage: u8, // 0 = TTMove, 1 = GenerateCaptures, 2 = Captures, 3 = Done
+    tt_move: Move,
+    history: *const History,
+    moves: MoveList,
+    scores: [std::mem::MaybeUninit<i32>; 256],
+    index: usize,
+    checkers: Bitboard,
+    pinned: Bitboard,
+}
+
+impl QsCapturePicker {
+    #[inline(always)]
+    pub fn new(
+        tt_move: Move,
+        history: &History,
+        checkers: Bitboard,
+        pinned: Bitboard,
+    ) -> Self {
+        QsCapturePicker {
+            stage: 0,
+            tt_move,
+            history: history as *const History,
+            moves: MoveList::new(),
+            scores: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
+            index: 0,
+            checkers,
+            pinned,
+        }
+    }
+
+    #[inline(always)]
+    pub fn next(&mut self, board: &Board) -> Move {
+        if self.stage == 2 && self.index < self.moves.len {
+            return self.pick_best();
+        }
+        self.next_slow(board)
+    }
+
+    #[inline(never)]
+    fn next_slow(&mut self, board: &Board) -> Move {
+        loop {
+            match self.stage {
+                0 => {
+                    self.stage = 1;
+                    if self.tt_move != NO_MOVE
+                        && is_pseudo_legal(board, self.tt_move)
+                        && board.is_legal(self.tt_move, self.pinned, self.checkers)
+                    {
+                        return self.tt_move;
+                    }
+                }
+                1 => {
+                    self.moves.clear();
+                    generate_captures_into(board, &mut self.moves);
+                    let generated = self.moves.len;
+                    let mut kept = 0usize;
+                    let history = unsafe { &*self.history };
+                    for i in 0..generated {
+                        let m = self.moves.get(i);
+                        if m == self.tt_move {
+                            continue;
+                        }
+                        let capt_hist = capt_hist_score_static(board, history, m);
+                        let cap_score = mvv_lva(board, m) + capt_hist * 5 / 4;
+                        self.moves.set(kept, m);
+                        self.scores[kept].write(cap_score);
+                        kept += 1;
+                    }
+                    self.moves.len = kept;
+                    self.index = 0;
+                    self.stage = 2;
+                }
+                2 => {
+                    if self.index < self.moves.len {
+                        return self.pick_best();
+                    }
+                    self.stage = 3;
+                    return NO_MOVE;
+                }
+                _ => return NO_MOVE,
+            }
+        }
+    }
+
+    #[inline]
+    fn pick_best(&mut self) -> Move {
+        let mut best_idx = self.index;
+        let mut best_score = unsafe { self.scores[self.index].assume_init() };
+        for i in (self.index + 1)..self.moves.len {
+            let s = unsafe { self.scores[i].assume_init() };
+            if s > best_score {
+                best_score = s;
+                best_idx = i;
+            }
+        }
+        if best_idx != self.index {
+            self.moves.swap(self.index, best_idx);
+            self.scores.swap(self.index, best_idx);
+        }
+        let mv = self.moves.get(self.index);
+        self.index += 1;
+        mv
+    }
 }
 
 /// Capture-only picker used by ProbCut: TT move first, then captures scored by
@@ -1797,7 +1787,7 @@ mod cont_hist_symmetry_tests {
                     Default::default(), &mps, &mts,
                 );
 
-                let sub = mp.cont_hist_subs[0].unwrap_or_else(|| panic!(
+                let sub = mp.resolve_cont_hist_subs()[0].unwrap_or_else(|| panic!(
                     "plane {plane} (prior_to {prior_to}) produced NO cont-hist sub-table — \
                      a bound guard is still using a stale literal instead of CONT_PLANES"));
                 let got = unsafe { (*sub)[3][17].load(std::sync::atomic::Ordering::Relaxed) };
@@ -1821,7 +1811,7 @@ mod cont_hist_symmetry_tests {
             &board, NO_MOVE, 7, 0, 0, &h, &c, NO_MOVE, None,
             Default::default(), &mps, &mts,
         );
-        assert!(mp.cont_hist_subs[0].is_none(), "null sentinel must not select a plane");
+        assert!(mp.resolve_cont_hist_subs()[0].is_none(), "null sentinel must not select a plane");
     }
 }
 
