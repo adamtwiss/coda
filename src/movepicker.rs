@@ -723,14 +723,65 @@ impl MovePicker {
         let us = board.side_to_move;
         let them = 1 - us;
         let occ = board.colors[us as usize] | board.colors[them as usize];
-        let enemy_non_pawns = board.colors[them as usize]
-            & !(board.pieces[PAWN as usize] | board.pieces[KING as usize]);
-        let their_pawns = board.pieces[PAWN as usize] & board.colors[them as usize];
+        let their_bb = board.colors[them as usize];
+        let enemy_q = board.pieces[QUEEN as usize] & their_bb;
+        let enemy_r = board.pieces[ROOK as usize] & their_bb;
+        let enemy_m = (board.pieces[BISHOP as usize] | board.pieces[KNIGHT as usize]) & their_bb;
+        let enemy_non_pawns = enemy_q | enemy_r | enemy_m;
+        let their_pawns = board.pieces[PAWN as usize] & their_bb;
         let enemy_pawn_attacks = if them == WHITE {
             ((their_pawns & !FILE_A) << 7) | ((their_pawns & !FILE_H) << 9)
         } else {
             ((their_pawns & !FILE_A) >> 9) | ((their_pawns & !FILE_H) >> 7)
         };
+        const _: () = assert!(see_value(KNIGHT) == see_value(BISHOP));
+        let mover_terms: [i32; 5] = [
+            see_value(PAWN) * offense_mover_w / 100,
+            see_value(KNIGHT) * offense_mover_w / 100,
+            see_value(BISHOP) * offense_mover_w / 100,
+            see_value(ROOK) * offense_mover_w / 100,
+            see_value(QUEEN) * offense_mover_w / 100,
+        ];
+
+        // Reverse-attack reachability masks from enemy non-pawns on current `occ`.
+        // For any quiet slider move (from -> to) whose `from` does not lie in the
+        // enemy non-pawns' attack mask on `occ`, removing `from` cannot unblock any
+        // ray from any enemy non-pawn, so `to`'s threat tier is answered directly
+        // by bit-tests against these masks without a per-move slider magic lookup.
+        let our_bb = board.colors[us as usize];
+        let use_diag = enemy_non_pawns != 0 && n > 6
+            && ((board.pieces[BISHOP as usize] | board.pieces[QUEEN as usize]) & our_bb) != 0;
+        let use_orth = enemy_non_pawns != 0 && n > 6
+            && ((board.pieces[ROOK as usize] | board.pieces[QUEEN as usize]) & our_bb) != 0;
+        let mut diag_q = 0u64;
+        let mut diag_r = 0u64;
+        let mut diag_all = 0u64;
+        if use_diag {
+            let mut bb = enemy_q;
+            while bb != 0 { diag_q |= bishop_attacks(pop_lsb(&mut bb), occ); }
+            let mut bb = enemy_r;
+            while bb != 0 { diag_r |= bishop_attacks(pop_lsb(&mut bb), occ); }
+            let mut bb = enemy_m;
+            let mut diag_m = 0u64;
+            while bb != 0 { diag_m |= bishop_attacks(pop_lsb(&mut bb), occ); }
+            diag_all = diag_q | diag_r | diag_m;
+        }
+        let mut orth_q = 0u64;
+        let mut orth_r = 0u64;
+        let mut orth_all = 0u64;
+        if use_orth {
+            let mut bb = enemy_q;
+            while bb != 0 { orth_q |= rook_attacks(pop_lsb(&mut bb), occ); }
+            let mut bb = enemy_r;
+            while bb != 0 { orth_r |= rook_attacks(pop_lsb(&mut bb), occ); }
+            let mut bb = enemy_m;
+            let mut orth_m = 0u64;
+            while bb != 0 { orth_m |= rook_attacks(pop_lsb(&mut bb), occ); }
+            orth_all = orth_q | orth_r | orth_m;
+        }
+        let queen_q = diag_q | orth_q;
+        let queen_r = diag_r | orth_r;
+        let queen_all = diag_all | orth_all;
 
         // Everything the per-move loop reads from `self` is fixed for this
         // generation, so it is resolved once here. A look-back ply with no
@@ -829,37 +880,120 @@ impl MovePicker {
             // can sharpen or flatten that contrast (see OFFENSE_SCALE_PCT).
             // Safety filter: skip if `to` is attacked by an enemy pawn (the
             // pawn recapture would be net negative for any non-pawn mover).
-            if pt < 6 {
-                // We'd be on `to` after the move; compute attacks from `to` by our piece type.
-                let attacks_from_to = match pt {
-                    0 => pawn_attacks(us, to as u32),  // pawn
-                    1 => knight_attacks(to as u32),
-                    2 => bishop_attacks(to as u32, occ & !(1u64 << from)),  // bishop: occ minus our from-square
-                    3 => rook_attacks(to as u32, occ & !(1u64 << from)),    // rook
-                    4 => queen_attacks(to as u32, occ & !(1u64 << from)),   // queen
-                    _ => 0,  // king — no threat lift, too risky
-                };
-                if attacks_from_to & enemy_non_pawns != 0 {
-                    // Only skip if WE would be a bigger target than a pawn
-                    let unsafe_square = pt != 0 && (enemy_pawn_attacks & (1u64 << to)) != 0;
-                    if !unsafe_square {
-                        let mut hits = attacks_from_to & enemy_non_pawns;
-                        let mut t_val = 0;
-                        while hits != 0 {
-                            let t_sq = hits.trailing_zeros() as u8;
-                            hits &= hits - 1;
-                            t_val = t_val.max(see_value(board.piece_type_at(t_sq)));
+            // Gate on enemy non-pawns, non-king mover, and pawn-safety BEFORE
+            // any slider attack lookup (both offense and knight-fork skip when
+            // `to` is attacked by an enemy pawn for non-pawn movers).
+            let to_bb = 1u64 << to;
+            if enemy_non_pawns != 0 && pt < 5 && (pt == 0 || (enemy_pawn_attacks & to_bb) == 0) {
+                let from_bb = 1u64 << from;
+                let t_val = match pt {
+                    0 => {
+                        let hits = pawn_attacks(us, to as u32) & enemy_non_pawns;
+                        if hits == 0 {
+                            0
+                        } else if hits & enemy_q != 0 {
+                            see_value(QUEEN)
+                        } else if hits & enemy_r != 0 {
+                            see_value(ROOK)
+                        } else {
+                            see_value(KNIGHT)
                         }
-                        score += offense_base * t_val
-                            / (t_val + see_value(pt) * offense_mover_w / 100);
                     }
-                    // Knight-fork bonus: knight move attacking 2+ enemy
-                    // non-pawn pieces from `to` is a fork. Tunable
-                    // (KNIGHT_FORK_BONUS), stacks on top of offense.
-                    if kf_bonus > 0 && pt == 1 && !unsafe_square
-                        && popcount(attacks_from_to & enemy_non_pawns) >= 2 {
-                        score += kf_bonus;
+                    1 => {
+                        let hits = knight_attacks(to as u32) & enemy_non_pawns;
+                        if hits == 0 {
+                            0
+                        } else {
+                            // Knight-fork bonus: knight move attacking 2+ enemy
+                            // non-pawn pieces from `to` is a fork.
+                            if kf_bonus > 0 && (hits & (hits - 1)) != 0 {
+                                score += kf_bonus;
+                            }
+                            if hits & enemy_q != 0 {
+                                see_value(QUEEN)
+                            } else if hits & enemy_r != 0 {
+                                see_value(ROOK)
+                            } else {
+                                see_value(KNIGHT)
+                            }
+                        }
                     }
+                    2 => {
+                        if use_diag && (from_bb & diag_all) == 0 {
+                            if to_bb & diag_all == 0 {
+                                0
+                            } else if to_bb & diag_q != 0 {
+                                see_value(QUEEN)
+                            } else if to_bb & diag_r != 0 {
+                                see_value(ROOK)
+                            } else {
+                                see_value(KNIGHT)
+                            }
+                        } else {
+                            let hits = bishop_attacks(to as u32, occ & !from_bb) & enemy_non_pawns;
+                            if hits == 0 {
+                                0
+                            } else if hits & enemy_q != 0 {
+                                see_value(QUEEN)
+                            } else if hits & enemy_r != 0 {
+                                see_value(ROOK)
+                            } else {
+                                see_value(KNIGHT)
+                            }
+                        }
+                    }
+                    3 => {
+                        if use_orth && (from_bb & orth_all) == 0 {
+                            if to_bb & orth_all == 0 {
+                                0
+                            } else if to_bb & orth_q != 0 {
+                                see_value(QUEEN)
+                            } else if to_bb & orth_r != 0 {
+                                see_value(ROOK)
+                            } else {
+                                see_value(KNIGHT)
+                            }
+                        } else {
+                            let hits = rook_attacks(to as u32, occ & !from_bb) & enemy_non_pawns;
+                            if hits == 0 {
+                                0
+                            } else if hits & enemy_q != 0 {
+                                see_value(QUEEN)
+                            } else if hits & enemy_r != 0 {
+                                see_value(ROOK)
+                            } else {
+                                see_value(KNIGHT)
+                            }
+                        }
+                    }
+                    _ => {
+                        // pt == 4 (QUEEN)
+                        if use_diag && use_orth && (from_bb & queen_all) == 0 {
+                            if to_bb & queen_all == 0 {
+                                0
+                            } else if to_bb & queen_q != 0 {
+                                see_value(QUEEN)
+                            } else if to_bb & queen_r != 0 {
+                                see_value(ROOK)
+                            } else {
+                                see_value(KNIGHT)
+                            }
+                        } else {
+                            let hits = queen_attacks(to as u32, occ & !from_bb) & enemy_non_pawns;
+                            if hits == 0 {
+                                0
+                            } else if hits & enemy_q != 0 {
+                                see_value(QUEEN)
+                            } else if hits & enemy_r != 0 {
+                                see_value(ROOK)
+                            } else {
+                                see_value(KNIGHT)
+                            }
+                        }
+                    }
+                };
+                if t_val != 0 {
+                    score += offense_base * t_val / (t_val + mover_terms[pt as usize]);
                 }
             }
 
