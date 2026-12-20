@@ -8208,10 +8208,13 @@ let singular_beta = tt_score_local - depth;
         && !(best_score >= beta && best_score <= static_eval); // direction-consistent
     let corrhist_upper_ok = best_score <= alpha_orig  // fail-low: upper bound
         && best_score < static_eval;                   // corrected eval was over-optimistic
+    // Because Coda is fail-soft and keeps a best_move even on fail-low
+    // (<= alpha_orig), gating corrhist_upper_ok on !best_move_noisy silently
+    // drops downward updates whenever the least-bad move in a fail-low node
+    // happened to be a capture. Gate only corrhist_lower_ok on !best_move_noisy.
     if !in_check
-        && !best_move_noisy
         && info.excluded_move[ply_u] == NO_MOVE
-        && (corrhist_lower_ok || corrhist_upper_ok)
+        && ((corrhist_lower_ok && !best_move_noisy) || corrhist_upper_ok)
         // is_decisive covers the mate OR TB range
         && !is_decisive(best_score)
         && scaled_eval > -(MATE_IN_MAX_PLY)
