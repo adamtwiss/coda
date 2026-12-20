@@ -1796,6 +1796,9 @@ pub struct SearchInfo {
     /// evaluates the child before choosing its reduction; the child then reuses
     /// that value instead of paying for a second NNUE evaluation.
     eval_hint: [(u64, i32); MAX_PLY + 1],
+    /// Correction-history delta handed from parent Child-Eval LMR to child
+    /// (consume-once on exact hash match, cleared after the LMR probe).
+    corr_hint: [(u64, i32); MAX_PLY + 1],
     /// Per-ply tt_pv, so a child can inherit its parent's PV-region flag.
     tt_pv_stack: [bool; MAX_PLY + 1],
     /// LMR reduction applied at each ply (for hindsight reduction gating)
@@ -1936,6 +1939,7 @@ impl SearchInfo {
             static_evals: [0; MAX_PLY + 1],
             checkers_hint: [(0, 0); MAX_PLY + 1],
             eval_hint: [(0, 0); MAX_PLY + 1],
+            corr_hint: [(0, 0); MAX_PLY + 1],
             tt_pv_stack: [false; MAX_PLY + 1],
             reductions: [0; MAX_PLY + 1],
             excluded_move: [NO_MOVE; MAX_PLY + 1],
@@ -2894,14 +2898,20 @@ fn correction_value(info: &SearchInfo, board: &Board, ply: usize) -> i32 {
 /// old blend.
 #[inline]
 fn corrected_eval(info: &SearchInfo, board: &Board, raw_eval: i32, ply: usize) -> i32 {
-    // There is deliberately no material damping here: the residual update
-    // baseline makes corrhist converge to the true (~0) correction in
-    // low-signal positions, so a piece-count fortress guard is redundant.
     let adjusted = raw_eval + correction_value(info, board, ply);
-    // Keep the corrected static eval strictly inside the non-mate band so it
-    // can never be read back as a mate by the MATE_IN_MAX_PLY guards. (Real
-    // evals live in ±4095, so this clamp is purely defensive.)
     adjusted.clamp(-MATE_IN_MAX_PLY + 1, MATE_IN_MAX_PLY - 1)
+}
+
+#[inline]
+fn corrected_eval_with_hint(info: &mut SearchInfo, board: &Board, raw_eval: i32, ply: usize) -> i32 {
+    let corr = if ply < info.corr_hint.len() && info.corr_hint[ply].0 == board.hash {
+        let c = info.corr_hint[ply].1;
+        info.corr_hint[ply].0 = 0;
+        c
+    } else {
+        correction_value(info, board, ply)
+    };
+    (raw_eval + corr).clamp(-MATE_IN_MAX_PLY + 1, MATE_IN_MAX_PLY - 1)
 }
 
 /// Update correction history entry with gravity.
@@ -3959,6 +3969,7 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
     info.static_evals = [0; MAX_PLY + 1];
     info.checkers_hint = [(0, 0); MAX_PLY + 1];
     info.eval_hint = [(0, 0); MAX_PLY + 1];
+    info.corr_hint = [(0, 0); MAX_PLY + 1];
     info.reductions = [0; MAX_PLY + 1];
     info.excluded_move = [NO_MOVE; MAX_PLY + 1];
     info.moved_piece_stack = [0; MAX_PLY + 1];
@@ -4345,6 +4356,7 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
     info.static_evals = [0; MAX_PLY + 1];
     info.checkers_hint = [(0, 0); MAX_PLY + 1];
     info.eval_hint = [(0, 0); MAX_PLY + 1];
+    info.corr_hint = [(0, 0); MAX_PLY + 1];
     info.depth_nodes = [0; MAX_PLY + 1];
     info.completed_depth = 0;
     // Reset the shared instant-reply gate inputs for THIS search. The UCI
@@ -5891,14 +5903,6 @@ fn negamax(
     let tt_entry = info.tt.probe(board.hash);
     let tt_hit = tt_entry.hit;
 
-    // Prefetch the five correction-history rows corrected_eval will read
-    // (~240 lines / a few hundred cycles from here on the common paths).
-    // The tables total ~3MB (cont_corr alone 2.8MB) and are evicted by
-    // NNUE weight traffic between nodes, so these reads otherwise miss.
-    // All indices derive from board state available right now. Wasted on
-    // TT-cutoff / in-check exits — measured +0.5% median cycles, 63/100
-    // positive pairs, sign-test p=0.006 (same-binary toggle protocol).
-    prefetch_corr_rows(info, board, ply_u);
     let tt_cur_gen = info.tt.current_generation();
     let tt_cross_gen = tt_hit && tt_entry.generation != tt_cur_gen;
     info.stats.tt_probes += 1;
@@ -6165,7 +6169,11 @@ fn negamax(
         }
     }
 
-    // (Leaf-node quiescence dispatch happens at the top of negamax.)
+    // Prefetch the five correction-history rows AFTER TT cutoffs (and skip
+    // when parent Child-Eval LMR already supplied a valid corr_hint).
+    if info.corr_hint[ply_u].0 != board.hash {
+        prefetch_corr_rows(info, board, ply_u);
+    }
 
     // Compute checkers, in_check. `pinned` is computed later, just before
     // ProbCut: only the move loops read it, so the RFP / NMP / razoring exits
@@ -6236,7 +6244,7 @@ fn negamax(
         }
         scaled_eval = apply_halfmove_scale(raw_eval, board.halfmove);
         // Apply correction history to the halfmove-scaled value
-        static_eval = if FEAT_CORRECTION.load(Ordering::Relaxed) { corrected_eval(info, board, scaled_eval, ply_u) } else { scaled_eval };
+        static_eval = if FEAT_CORRECTION.load(Ordering::Relaxed) { corrected_eval_with_hint(info, board, scaled_eval, ply_u) } else { scaled_eval };
         if ply_u < MAX_PLY {
             info.static_evals[ply_u] = static_eval;
         }
@@ -6633,33 +6641,36 @@ fn negamax(
     //   on the bound type. A LOWER bound < probcut_beta means "score is AT
     //   LEAST X" — not "no chance at probcut_beta", since the true score can
     //   be much higher. Only UPPER/EXACT bounds are evidence of a ceiling.
-    let probcut_margin = (tp(&PROBCUT_MARGIN)
-        - (improving as i32) * tp(&PROBCUT_MARGIN_IMP))
-        .max(1);
-    let probcut_root_over = (info.root_depth - tp(&PROBCUT_ROOT_THRESH)).max(0);
-    let probcut_fade_span = tp(&PROBCUT_ROOT_FADE_10X).max(10);
-    let probcut_fade_num = (probcut_fade_span - 10 * probcut_root_over).clamp(0, probcut_fade_span);
-    let probcut_beta = beta + probcut_margin
-        + (tp(&PROBCUT_ROOT_MARGIN) * probcut_fade_num) / probcut_fade_span;
-    let probcut_min_depth_10x = tp(&PROBCUT_MIN_DEPTH_10X)
-        + (tp(&PROBCUT_ROOT_MIN_DEPTH_10X) * probcut_fade_num) / probcut_fade_span;
-    let probcut_min_depth = (probcut_min_depth_10x + 5) / 10;
-    let probcut_tt_noshot = if tt_has_search_bound(&tt_entry)
-        && tt_entry.depth >= depth - tp(&PROBCUT_TT_DEPTH_SLACK)
-    {
-        let adj_score = score_from_tt(tt_entry.score, ply, board.halfmove);
-        (tt_entry.flag == TT_FLAG_UPPER || tt_entry.flag == TT_FLAG_EXACT)
-            && adj_score < probcut_beta
-    } else {
-        false
-    };
-    if !in_check && ply > 0 && !is_pv && depth >= probcut_min_depth
+    // Gate on cheap node invariants before running ProbCut's fade divisions
+    // and score_from_tt so >85% non-ProbCut nodes skip the arithmetic.
+    if !in_check && ply > 0 && !is_pv
         && beta.abs() < MATE_IN_MAX_PLY  // skip for mate/TB scores
         && info.excluded_move[ply_u] == NO_MOVE  // skip during SE verification
-        && !probcut_tt_noshot  // TT says no chance
         && king_zone_pressure < tp10(&PROBCUT_KING_ZONE_MAX_10X)  // A3: skip in high-threat positions
         && FEAT_PROBCUT.load(Ordering::Relaxed)
     {
+        let probcut_root_over = (info.root_depth - tp(&PROBCUT_ROOT_THRESH)).max(0);
+        let probcut_fade_span = tp(&PROBCUT_ROOT_FADE_10X).max(10);
+        let probcut_fade_num = (probcut_fade_span - 10 * probcut_root_over).clamp(0, probcut_fade_span);
+        let probcut_min_depth_10x = tp(&PROBCUT_MIN_DEPTH_10X)
+            + (tp(&PROBCUT_ROOT_MIN_DEPTH_10X) * probcut_fade_num) / probcut_fade_span;
+        let probcut_min_depth = (probcut_min_depth_10x + 5) / 10;
+        if depth >= probcut_min_depth {
+            let probcut_margin = (tp(&PROBCUT_MARGIN)
+                - (improving as i32) * tp(&PROBCUT_MARGIN_IMP))
+                .max(1);
+            let probcut_beta = beta + probcut_margin
+                + (tp(&PROBCUT_ROOT_MARGIN) * probcut_fade_num) / probcut_fade_span;
+            let probcut_tt_noshot = if tt_has_search_bound(&tt_entry)
+                && tt_entry.depth >= depth - tp(&PROBCUT_TT_DEPTH_SLACK)
+            {
+                let adj_score = score_from_tt(tt_entry.score, ply, board.halfmove);
+                (tt_entry.flag == TT_FLAG_UPPER || tt_entry.flag == TT_FLAG_EXACT)
+                    && adj_score < probcut_beta
+            } else {
+                false
+            };
+            if !probcut_tt_noshot {
         // The audit found no failed full-depth confirmations among sampled
         // promotions. Give promotion candidates a modestly lower threshold
         // without changing ordinary captures.
@@ -6771,6 +6782,8 @@ fn negamax(
                 return score - (candidate_beta - beta);
             }
         }
+            }
+        }
     }
 
     if tt_static_eval_hit && depth >= 3 {
@@ -6867,10 +6880,16 @@ fn negamax(
     // multiplier), resolved once per node: 4 popcounts on the node's board.
     // Endgames want harder shallow quiet pruning than middlegames; see
     // PHASE_MAT_LO/HI in `tunables!`.
-    let phase_mat = phase_material(board);
-    let lmp_base = round10(phase_blend(phase_mat,
-        LMP_BASE_10X.load(Ordering::Relaxed), LMP_BASE_END_10X.load(Ordering::Relaxed)));
-    let see_quiet_mult = phase_blend(phase_mat, tp(&SEE_QUIET_MULT), tp(&SEE_QUIET_MULT_END));
+    let (lmp_base, see_quiet_mult) = if ply > 0 && !in_check {
+        let phase_mat = phase_material(board);
+        (
+            round10(phase_blend(phase_mat,
+                LMP_BASE_10X.load(Ordering::Relaxed), LMP_BASE_END_10X.load(Ordering::Relaxed))),
+            phase_blend(phase_mat, tp(&SEE_QUIET_MULT), tp(&SEE_QUIET_MULT_END)),
+        )
+    } else {
+        (0, 0)
+    };
 
     // PV TT-move depth floor. At a PV node the TT move is searched first and
     // full-window, so its search IS the PV line. When that move comes from an
@@ -6999,61 +7018,45 @@ fn negamax(
             }
         }
 
-        // Estimated LMR depth for pre-MakeMove pruning (SEE quiet, futility).
-        // Computed once and shared — no depth ceiling; at high depths lmr_d
-        // collapses to 1, so thresholds naturally become permissive.
-        let lmr_d = if move_count > 1 && depth >= 2 {
-            // Table is centi-ply; gates want integer plies (floor = old value).
-            let r = lmr_reduction((depth as usize).min(63) as i32, (move_count as usize).min(63) as i32) / LMR_SCALE;
-            if r > 0 { (depth - r).max(1) } else { depth }
-        } else {
-            depth
-        };
-
-        // Futility pruning. Deliberately ABOVE SEE-quiet so the cheap static
-        // prune fires first and SEE-quiet only runs see_ge on the survivors;
-        // 5/6 reference engines order it this way.
-        // Skip quiet moves when static eval + margin is below alpha. Uses shared
-        // lmr_d for both gate and margin.
-        if ply > 0 && static_eval > -INFINITY && !in_check
-            && !is_cap && !is_promo
-            && !is_loss(best_score)
-            && beta < MATE_IN_MAX_PLY  // forced-win guard: don't futility-prune quiets while proving a win
-            && FEAT_FUTILITY.load(Ordering::Relaxed)
-            && lmr_d <= tp(&FUT_LMR_DEPTH)
-        {
-            let main_hist = info.history.main_score(from, to, enemy_attacks);
-            let hist_adj = main_hist / 128;
-            let threats_adj = any_threat_count * tp(&FUT_THREATS_MARGIN);
-            let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d * tp(&FUT_PER_DEPTH));
-            let futility_value = static_eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH) + hist_adj + threats_adj - mc_adj;
-            // Direct-check carve-out + strong-history exemption: a move that
-            // gives check, or one our own history rates highly, is not futile.
-            if futility_value <= alpha && main_hist < tp(&FUT_HIST_EXEMPT) && !board.gives_direct_check(mv) {
-                trace_gate!(info, board.hash, ply, mv, "futility", depth, move_count);
-                info.stats.futility_prunes += 1;
-                // Unlike LMP, futility is move-specific: main history and the
-                // reduced depth can differ across the ordered quiet tail. Let
-                // later quiets face their own predicate instead of assuming
-                // this first failure proves that every remaining move fails.
-                continue;
-            }
-        }
-
-        // SEE quiet pruning: prune quiet moves landing on attacked squares.
-        // Use lmrDepth² scaling (matching Stockfish/Berserk/Obsidian).
+        // Quiet pre-MakeMove pruning (futility + SEE quiet). Compute shared
+        // estimated LMR depth only when the common quiet-pruning guard holds
+        // so captures, promotions, in-check moves, and root moves skip the
+        // LMR lookup and division completely.
         if ply > 0 && !in_check
             && !is_cap && !is_promo
-            && mv != tt_move
             && !is_loss(best_score)
-            && beta < MATE_IN_MAX_PLY  // forced-win guard: don't SEE-prune quiets while proving a win
-            && FEAT_SEE_PRUNE.load(Ordering::Relaxed)
+            && beta < MATE_IN_MAX_PLY
         {
-            let see_quiet_threshold = -see_quiet_mult * lmr_d * lmr_d;
-            if !see_ge(board, mv, see_quiet_threshold) {
-                trace_gate!(info, board.hash, ply, mv, "see_quiet", depth, move_count);
-                info.stats.see_prunes += 1;
-                continue;
+            let lmr_d = if move_count > 1 && depth >= 2 {
+                let r = lmr_reduction((depth as usize).min(63) as i32, (move_count as usize).min(63) as i32) / LMR_SCALE;
+                if r > 0 { (depth - r).max(1) } else { depth }
+            } else {
+                depth
+            };
+
+            if static_eval > -INFINITY
+                && FEAT_FUTILITY.load(Ordering::Relaxed)
+                && lmr_d <= tp(&FUT_LMR_DEPTH)
+            {
+                let main_hist = info.history.main_score(from, to, enemy_attacks);
+                let hist_adj = main_hist / 128;
+                let threats_adj = any_threat_count * tp(&FUT_THREATS_MARGIN);
+                let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d * tp(&FUT_PER_DEPTH));
+                let futility_value = static_eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH) + hist_adj + threats_adj - mc_adj;
+                if futility_value <= alpha && main_hist < tp(&FUT_HIST_EXEMPT) && !board.gives_direct_check(mv) {
+                    trace_gate!(info, board.hash, ply, mv, "futility", depth, move_count);
+                    info.stats.futility_prunes += 1;
+                    continue;
+                }
+            }
+
+            if mv != tt_move && FEAT_SEE_PRUNE.load(Ordering::Relaxed) {
+                let see_quiet_threshold = -see_quiet_mult * lmr_d * lmr_d;
+                if !see_ge(board, mv, see_quiet_threshold) {
+                    trace_gate!(info, board.hash, ply, mv, "see_quiet", depth, move_count);
+                    info.stats.see_prunes += 1;
+                    continue;
+                }
             }
         }
 
@@ -7532,7 +7535,11 @@ let singular_beta = tt_score_local - depth;
                     };
                     let child_scaled = apply_halfmove_scale(child_raw, board.halfmove);
                     let child_eval = if FEAT_CORRECTION.load(Ordering::Relaxed) {
-                        corrected_eval(info, board, child_scaled, ply_u + 1)
+                        let corr = correction_value(info, board, ply_u + 1);
+                        if ply_u + 1 < MAX_PLY {
+                            info.corr_hint[ply_u + 1] = (board.hash, corr);
+                        }
+                        (child_scaled + corr).clamp(-MATE_IN_MAX_PLY + 1, MATE_IN_MAX_PLY - 1)
                     } else {
                         child_scaled
                     };
@@ -7703,6 +7710,9 @@ let singular_beta = tt_score_local - depth;
             // hindsight reduce/extend (SF and Stormphrax both zero their
             // reduction slot after the reduced search).
             info.reductions[ply_u] = 0;
+            if ply_u + 1 < MAX_PLY {
+                info.corr_hint[ply_u + 1].0 = 0;
+            }
 
             if lmr_score > alpha { info.stats.ts_lmr_failhigh += 1; }
             if lmr_score > alpha && !info.stop.load(Ordering::Relaxed) {
@@ -8608,7 +8618,7 @@ fn quiescence_with_depth(
         // Thor 846ae37), so this is untestable by SPRT — but the clamp's own
         // history records the unclamped version panicking and throwing a won
         // game in live play, so the condition has occurred.
-        corrected_eval(info, board, scaled_stand_pat, (ply as usize).min(MAX_PLY - 1))
+        corrected_eval_with_hint(info, board, scaled_stand_pat, (ply as usize).min(MAX_PLY - 1))
     } else {
         scaled_stand_pat
     };

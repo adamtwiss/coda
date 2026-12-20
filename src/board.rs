@@ -1228,8 +1228,7 @@ impl Board {
             self.hash ^= ep_key(file_of(self.ep_square));
         }
 
-        // Remove old castling hash
-        self.hash ^= self.castle_hash(self.castling);
+        let old_castling = self.castling;
 
         // Clear threat deltas for this move
         let gen_threats = self.generate_threat_deltas;
@@ -1285,8 +1284,16 @@ impl Board {
             }
         }
 
-        // Update castling rights (for any move from/to relevant squares)
-        self.castling &= self.castle_mask[from as usize] & self.castle_mask[to as usize];
+        // Update castling rights and hash only when rights actually change
+        // (>97% of moves leave castling rights untouched; endgames skip both
+        // castle_mask loads too).
+        if old_castling != 0 {
+            let new_castling = old_castling & self.castle_mask[from as usize] & self.castle_mask[to as usize];
+            if new_castling != old_castling {
+                self.hash ^= self.castle_hash(old_castling) ^ self.castle_hash(new_castling);
+                self.castling = new_castling;
+            }
+        }
 
         // Update en passant — detect double push by distance.
         // Only XOR ep_key into the hash if the OTHER side (them = the next
@@ -1302,9 +1309,6 @@ impl Board {
                 self.hash ^= ep_key(file_of(new_ep));
             }
         }
-
-        // Update castling hash
-        self.hash ^= self.castle_hash(self.castling);
 
         // Update halfmove clock
         if pt == PAWN || captured != NO_PIECE_TYPE {
