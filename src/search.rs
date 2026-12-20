@@ -7450,10 +7450,11 @@ let singular_beta = tt_score_local - depth;
                     reduction -= LMR_SCALE;
                 }
 
-                // LMR correction: TT bound already below alpha.
-                // Exclude eval-only stubs (depth == -2, sentinel score -INFINITY),
-                // whose sentinel score would otherwise always satisfy <= alpha.
-                if tt_has_search_bound(&tt_entry) {
+                // LMR correction: TT ceiling already at or below alpha.
+                // Exclude eval-only stubs (depth == -2, sentinel score -INFINITY)
+                // and LOWER bounds (which only bound the score from below, giving
+                // no evidence that the node fails low — mirrors ProbCut's bound check).
+                if tt_has_search_bound(&tt_entry) && tt_entry.flag != TT_FLAG_LOWER {
                     let tt_score_node = score_from_tt(tt_entry.score, ply, board.halfmove);
                     // TT already says this node can't beat alpha.
                     if tt_score_node <= alpha {
@@ -7628,8 +7629,9 @@ let singular_beta = tt_score_local - depth;
                     }
 
                     // TT-says-below-alpha term, applied to noisy moves
-                    // too. Same tunables and eval-stub guard as the quiet block.
-                    if tt_has_search_bound(&tt_entry) {
+                    // too. Same tunables, eval-stub guard, and UPPER/EXACT-only
+                    // bound check as the quiet block.
+                    if tt_has_search_bound(&tt_entry) && tt_entry.flag != TT_FLAG_LOWER {
                         let tt_score_node = score_from_tt(tt_entry.score, ply, board.halfmove);
                         if tt_score_node <= alpha {
                             reduction += clock_blend(info.root_depth, tp(&LMR_TTALPHA_CENTI), tp(&LMR_TTALPHA_SHALLOW_CENTI));
