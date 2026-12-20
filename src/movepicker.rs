@@ -607,6 +607,23 @@ impl MovePicker {
             if m == self.tt_move {
                 continue;
             }
+            // Underpromotions (=R/=B/=N): never outrank ordinary captures or
+            // inflate move_count ahead of quiets, and don't read =Q's capture
+            // history slot. Route straight to bad_moves in main search, and
+            // score below ordinary captures in flat QS ordering.
+            if is_promotion(m) && move_flags(m) != FLAG_PROMOTE_Q {
+                let under_score = see_value(promotion_piece_type(m)) - see_value(QUEEN);
+                if self.no_see_partition {
+                    self.moves.set(kept, m);
+                    self.scores[kept].write(under_score);
+                    kept += 1;
+                } else if self.bad_len < 256 {
+                    self.bad_moves[self.bad_len].write(m);
+                    self.bad_scores[self.bad_len].write(under_score);
+                    self.bad_len += 1;
+                }
+                continue;
+            }
             // Dynamic SEE threshold: captures with strong history get a more
             // forgiving threshold, captures with poor history a stricter one.
             // Use captHist only (not MVV) to avoid inflation.

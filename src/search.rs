@@ -6663,7 +6663,7 @@ fn negamax(
         // The audit found no failed full-depth confirmations among sampled
         // promotions. Give promotion candidates a modestly lower threshold
         // without changing ordinary captures.
-        let pc_tt_beta = if is_promotion(tt_move) {
+        let pc_tt_beta = if move_flags(tt_move) == FLAG_PROMOTE_Q {
             probcut_beta - 32
         } else {
             probcut_beta
@@ -6687,7 +6687,7 @@ fn negamax(
             let mv = pc_picker.next(board);
             if mv == NO_MOVE { break; }
 
-            let candidate_beta = if is_promotion(mv) {
+            let candidate_beta = if move_flags(mv) == FLAG_PROMOTE_Q {
                 probcut_beta - 32
             } else {
                 probcut_beta
@@ -7339,7 +7339,11 @@ let singular_beta = tt_score_local - depth;
         // Non-capture promotions tracked with ct=0 (empty slot) — they train
         // capture history, so they must also be malus-eligible or the empty
         // slot only ever inflates.
-        if (is_cap || is_promo) && n_captures_tried < 32
+        // Exclude underpromotions (=R/=B/=N): all four promotions share the
+        // same History::capture[PAWN][to][ct] slot, so failed underpromotions
+        // otherwise dump 3x maluses into =Q's history entry.
+        if (is_cap || is_promo) && !(is_promo && flags != FLAG_PROMOTE_Q)
+            && n_captures_tried < 32
             && moved_piece != NO_PIECE {
                 let ct = if flags == FLAG_EN_PASSANT {
                     captured_type(PAWN)
@@ -8012,7 +8016,7 @@ let singular_beta = tt_score_local - depth;
                         // promotion (the only non-capture route into this branch):
                         // train slot 0 ("empty") — the slot capt_hist_score_static
                         // reads when ordering non-capture promos.
-                        if moved_piece != NO_PIECE {
+                        if moved_piece != NO_PIECE && !(is_promo && flags != FLAG_PROMOTE_Q) {
                             let cpt = if flags == FLAG_EN_PASSANT {
                                 captured_type(PAWN)
                             } else if captured_pt != NO_PIECE_TYPE {
@@ -8042,9 +8046,10 @@ let singular_beta = tt_score_local - depth;
                         let raw_cap_malus = capture_history_malus(depth);
                         let scale_factor = num_fail_highs.min(tp10(&NFH_CAP_10X));
                         let cap_malus = raw_cap_malus + raw_cap_malus * scale_factor * 10 / NFH_DIV_10X.load(Ordering::Relaxed).max(1);
-                        // is_promo joins is_cap: a promo cutoff move is the
-                        // last captures_tried entry and must not malus itself.
-                        let cap_count = if is_cap || is_promo { n_captures_tried.saturating_sub(1) } else { n_captures_tried };
+                        // Exclude cutoff move from captures_tried malus only if
+                        // it was actually recorded in captures_tried above.
+                        let tracked_in_caps = (is_cap || is_promo) && !(is_promo && flags != FLAG_PROMOTE_Q);
+                        let cap_count = if tracked_in_caps { n_captures_tried.saturating_sub(1) } else { n_captures_tried };
                         for i in 0..cap_count {
                             let (cp, ct, cv) = captures_tried[i];
                             History::update_cont_history(
@@ -8712,7 +8717,7 @@ fn quiescence_with_depth(
         // through — also the SF form.
         if qs_move_count >= qs_max_caps
             && !is_loss(best_score)
-            && !is_promotion(mv)
+            && move_flags(mv) != FLAG_PROMOTE_Q
         {
             continue;
         }
