@@ -8479,19 +8479,20 @@ fn quiescence_with_depth(
         let mut best_score = -INFINITY;
         let mut best_move = NO_MOVE;
         let mut move_count = 0i32;
+        let mut quiet_evasions = 0i32;
 
         loop {
             let mv = evasion_picker.next(board);
             if mv == NO_MOVE { break; }
 
-            // Skip quiet evasions once we have a non-losing score:
-            // SF searches quiet evasions only while still losing
-            // (it skips non-captures inside its !is_loss guard);
-            // Obsidian breaks after one quiet. Capture evasions always searched. The gate is
-            // only satisfiable after at least one legal move scored, so
-            // checkmate detection (move_count == 0) is unaffected.
+            // Skip remaining quiet evasions once we have a non-losing score AND
+            // have already searched at least one quiet evasion. Without the
+            // quiet_evasions >= 1 guard, a single losing capture evasion
+            // (ordered first at 1<<20 without SEE) scoring e.g. -1100 satisfies
+            // !is_loss(best_score) and skips every safe quiet king/block move.
             let ev_is_cap = board.is_capture(mv);
-            if !ev_is_cap && !is_promotion(mv) && !is_loss(best_score) {
+            let ev_is_quiet = !ev_is_cap && !is_promotion(mv);
+            if ev_is_quiet && quiet_evasions >= 1 && !is_loss(best_score) {
                 continue;
             }
 
@@ -8525,6 +8526,9 @@ fn quiescence_with_depth(
                     }
             info.tt.prefetch(board.hash);
             move_count += 1;
+            if ev_is_quiet {
+                quiet_evasions += 1;
+            }
 
             let score = -quiescence_with_depth(board, info, -beta, -alpha, ply + 1, qs_depth + 1);
             board.unmake_move();
