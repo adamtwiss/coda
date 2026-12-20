@@ -5999,19 +5999,17 @@ fn negamax(
                         info.stats.tt_cross_gen_cutoffs += 1;
                     }
                     // Defence-in-depth: validate tt_move is fully legal before
-                    // stuffing it into pv_table. This is a path that *could*
-                    // plant an illegal move (hash collision, torn write
-                    // surviving the XOR check) — empirically it never fires,
-                    // but the cost is O(1) and the failure mode is an illegal
-                    // PV move and a forfeited game.
-                    if tt_move != NO_MOVE && ply_u <= MAX_PLY
+                    // stuffing it into pv_table. Only a PV node (collapsed to
+                    // zero-window by mate-distance pruning) has a caller that
+                    // will read pv_table[ply_u]; skip the validation and PV
+                    // write on ordinary non-PV cutoffs (`pv_len[ply_u]` is
+                    // already 0 from node entry).
+                    if is_pv && tt_move != NO_MOVE && ply_u <= MAX_PLY
                         && crate::movepicker::is_pseudo_legal(board, tt_move)
                         && board.is_legal(tt_move, board.pinned(), board.checkers())
                     {
                         info.pv_table[ply_u][0] = tt_move;
                         info.pv_len[ply_u] = 1;
-                    } else if ply_u <= MAX_PLY {
-                        info.pv_len[ply_u] = 0;
                     }
                     // TT cutoff cont-hist malus: penalize opponent's last quiet move
                     // in context of our move before that (Alexandria pattern).
@@ -6045,103 +6043,6 @@ fn negamax(
                                 );
                             }
                         }
-                    }
-                    return tt_score;
-                }
-
-                // Fall through: use TT bounds to narrow alpha/beta window at non-PV nodes.
-                // Gated on halfmove_ok for the same reason the returns below are:
-                // near the 50-move cliff the stored tt_score is untrustworthy. At a
-                // zero-window node this narrowing can only ever fully collapse the window
-                // (tt_score > alpha implies tt_score >= beta), and the collapse-return
-                // below IS halfmove-gated — so without this gate, past the halfmove
-                // threshold the node falls through with an inverted window
-                // (alpha >= beta) and searches + TT-stores a degenerate full-depth
-                // bound.
-                if halfmove_ok && !child_disagrees {
-                    match tt_entry.flag {
-                        TT_FLAG_LOWER => {
-                            // At a zero window, raising alpha to a lower bound
-                            // above it collapses the window, i.e. it IS a
-                            // fail-high cutoff. Apply the same node-type rule as
-                            // the direct cutoff above (`cut_node ||
-                            // !score_above_beta`): at an expected all-node a
-                            // fail-high entry must not cut, so it must not
-                            // narrow its way into one either.
-                            if beta - alpha_orig == 1 && tt_score > alpha && cut_node {
-                                alpha = tt_score;
-                            }
-                        }
-                        TT_FLAG_UPPER => {
-                            if beta - alpha_orig == 1 && tt_score < beta {
-                                beta = tt_score;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                if alpha >= beta && halfmove_ok {
-                    if tt_move != NO_MOVE {
-                        info.stats.tt_cutoffs += 1;
-                        if tt_cross_gen {
-                            info.stats.tt_cross_gen_cutoffs += 1;
-                        }
-                        // Defence-in-depth: validate tt_move (see note at first cutoff site).
-                        if ply_u <= MAX_PLY
-                            && crate::movepicker::is_pseudo_legal(board, tt_move)
-                            && board.is_legal(tt_move, board.pinned(), board.checkers())
-                        {
-                            info.pv_table[ply_u][0] = tt_move;
-                            info.pv_len[ply_u] = 1;
-                        } else if ply_u <= MAX_PLY {
-                            info.pv_len[ply_u] = 0;
-                        }
-
-                        // History bonus for TT cutoff: reinforce move ordering.
-                        // Promotions count as NOISY here. Classifying non-capture
-                        // promotions as quiet (asymmetric with tt_move_noisy)
-                        // makes promo cutoffs write main-history bonuses into
-                        // from/to cells that genuine quiets then read.
-                        // Promos are ordered in the capture stage (MVV promo bonus
-                        // + capt-hist empty slot), so the capture branch below is
-                        // the one the read side actually consults.
-                        let tt_piece = board.piece_at(move_from(tt_move));
-                        let tt_is_cap = board.is_capture(tt_move)
-                            || is_promotion(tt_move);
-                        if !tt_is_cap && tt_piece != NO_PIECE {
-                            let bonus = history_bonus(depth);
-                            let tt_enemy_attacks = board.attacks_by_color(flip_color(board.side_to_move));
-                            History::update_history(
-                                info.history.main_entry(move_from(tt_move), move_to(tt_move), tt_enemy_attacks),
-                                bonus,
-                            );
-                        } else if tt_is_cap && tt_piece != NO_PIECE {
-                            let bonus = capture_history_bonus(depth);
-                            let cpt_pt = board.captured_piece_type(tt_move);
-                            let ct = if move_flags(tt_move) == FLAG_EN_PASSANT {
-                                captured_type(PAWN)
-                            } else if cpt_pt != NO_PIECE_TYPE {
-                                captured_type(cpt_pt)
-                            } else {
-                                0 // empty
-                            };
-                            History::update_cont_history(
-                                &mut info.history.capture[go_piece(tt_piece)][move_to(tt_move) as usize][ct],
-                                bonus,
-                            );
-                        }
-                    } else if ply_u <= MAX_PLY {
-                        info.pv_len[ply_u] = 0;
-                    }
-                    // TT score dampening: at non-PV nodes with non-mate lower-bound cutoffs,
-                    // blend the TT score toward beta to prevent score inflation
-                    if beta - alpha_orig == 1
-                        && tt_entry.flag == TT_FLAG_LOWER
-                        && !is_decisive(tt_score)
-                    {
-                        let w10 = tp(&TT_DAMP_TT_WEIGHT_10X);
-                        return (w10 * tt_score + 10 * beta) / (w10 + 10);
                     }
                     return tt_score;
                 }
@@ -7831,15 +7732,15 @@ let singular_beta = tt_score_local - depth;
                 alpha = score;
                 alpha_raise_count += 1;
 
-                // Update triangular PV table
-                if ply_u <= MAX_PLY {
+                // Update triangular PV table (PV nodes only; matches qs_update_pv)
+                if is_pv && ply_u <= MAX_PLY {
                     info.pv_table[ply_u][0] = mv;
                     let child_len = if ply_u < MAX_PLY { info.pv_len[ply_u + 1] } else { 0 };
                     let copy_len = child_len.min(MAX_PLY - ply_u);
                     for i in 0..copy_len {
                         info.pv_table[ply_u][1 + i] = info.pv_table[ply_u + 1][i];
                     }
-                    info.pv_len[ply_u] = 1 + child_len;
+                    info.pv_len[ply_u] = 1 + copy_len;
                 }
 
                 if alpha >= beta {
