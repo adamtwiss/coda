@@ -922,7 +922,7 @@ impl Board {
         let mut result = 0u64;
 
         // Bishop/queen lines, then rook/queen lines.
-        for mut potential in [bishop_attacks(ksq, 0) & diag_sliders, rook_attacks(ksq, 0) & orth_sliders] {
+        for mut potential in [bishop_attacks_empty(ksq) & diag_sliders, rook_attacks_empty(ksq) & orth_sliders] {
             while potential != 0 {
                 let slider_sq = pop_lsb(&mut potential);
                 let blockers = between(ksq, slider_sq) & occ;
