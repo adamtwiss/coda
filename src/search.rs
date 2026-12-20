@@ -6151,9 +6151,12 @@ fn negamax(
                 && FEAT_TT_NEARMISS.load(Ordering::Relaxed)
                 && halfmove_ok
             {
-                // TT near-miss cutoffs: accept entries 1 ply short with a score margin
+                // TT near-miss cutoffs: accept entries 1 ply short with a score margin.
+                // Gate LOWER fail-high near-misses on cut_node, matching the direct
+                // TT cutoff's node-type guard so expected all-nodes do not cut on
+                // shallower LOWER entries after refusing deeper ones.
                 let margin = 80;
-                if tt_entry.flag == TT_FLAG_LOWER && tt_score - margin >= beta {
+                if cut_node && tt_entry.flag == TT_FLAG_LOWER && tt_score - margin >= beta {
                     info.stats.tt_near_miss += 1;
                     return tt_score - margin;
                 }
