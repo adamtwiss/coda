@@ -3996,17 +3996,20 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
         info.nnue_net.as_ref().is_some_and(|n| n.num_pawn_pair_features > 0)
         && !crate::threat_accum::refresh_mode()
         && crate::threat_accum::eager_generation();
+    let fuse_threats = info.threat_stack.active
+        && info.nnue_net.as_ref().is_some_and(|n| n.threat_fusion_ok())
+        && !crate::threat_accum::refresh_mode();
     if info.threat_stack.active {
         info.threat_stack.reset();
         if let Some(ref net) = info.nnue_net {
             // The root refresh has to know the net's auxiliary blocks.
-            // pp_features is otherwise only assigned inside ensure_computed(),
-            // which has not run yet on a fresh stack, so the first search after
-            // a net load would refresh the root without its pawn-pair rows and
-            // every node would then replay from that base.
+            // Under fused threats, ThreatStack::values is never read, so skip
+            // the root threat refresh and avoid allocating standalone buffers.
             info.threat_stack.pp_features = net.num_pawn_pair_features;
-            info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, WHITE);
-            info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, BLACK);
+            if !fuse_threats {
+                info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, WHITE);
+                info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, BLACK);
+            }
         }
     }
     // Fused PSQ+threat accumulator (NNUEAccumulator::set_threat_fusion):
@@ -4014,8 +4017,7 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
     // deltas that refresh mode stops generating. A mode change invalidates the
     // stack, so rebuild the root here.
     if let (Some(net), Some(acc)) = (&info.nnue_net, &mut info.nnue_acc) {
-        acc.set_threat_fusion(info.threat_stack.active && net.threat_fusion_ok()
-            && !crate::threat_accum::refresh_mode());
+        acc.set_threat_fusion(fuse_threats);
         acc.materialize(net, board);
     }
 
@@ -4257,17 +4259,20 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
         && crate::threat_accum::eager_generation();
 
     // Initialize root position threat accumulator
+    let fuse_threats = info.threat_stack.active
+        && info.nnue_net.as_ref().is_some_and(|n| n.threat_fusion_ok())
+        && !crate::threat_accum::refresh_mode();
     if info.threat_stack.active {
         info.threat_stack.reset();
         if let Some(ref net) = info.nnue_net {
             // The root refresh has to know the net's auxiliary blocks.
-            // pp_features is otherwise only assigned inside ensure_computed(),
-            // which has not run yet on a fresh stack, so the first search after
-            // a net load would refresh the root without its pawn-pair rows and
-            // every node would then replay from that base.
+            // Under fused threats, ThreatStack::values is never read, so skip
+            // the root threat refresh and avoid allocating standalone buffers.
             info.threat_stack.pp_features = net.num_pawn_pair_features;
-            info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, WHITE);
-            info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, BLACK);
+            if !fuse_threats {
+                info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, WHITE);
+                info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, BLACK);
+            }
         }
     }
     // Fused PSQ+threat accumulator (NNUEAccumulator::set_threat_fusion):
@@ -4275,8 +4280,7 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
     // deltas that refresh mode stops generating. A mode change invalidates the
     // stack, so rebuild the root here.
     if let (Some(net), Some(acc)) = (&info.nnue_net, &mut info.nnue_acc) {
-        acc.set_threat_fusion(info.threat_stack.active && net.threat_fusion_ok()
-            && !crate::threat_accum::refresh_mode());
+        acc.set_threat_fusion(fuse_threats);
         acc.materialize(net, board);
     }
 
