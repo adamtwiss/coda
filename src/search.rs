@@ -3970,6 +3970,7 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
     info.tm_asp_fail_low = 0;
     info.tm_asp_fail_high = 0;
     info.tm_forced_state = ForcedState::None;
+    for v in info.root_move_nodes.iter_mut() { *v = 0; }
 
     // Mirror search()'s threat setup — helpers must evaluate consistently
     // with main or shared-TT entries disagree and search diverges at T>1.
@@ -6711,6 +6712,9 @@ fn negamax(
         MovePicker::new(board, order_move, safe_ply, checkers, pinned, &info.history, &info.cont, prev_move, pawn_hist_ref, enemy_attacks, &info.ply_state)
     };
     picker.threat_sq = threat_sq;
+    if ply == 0 && info.ply_state[0].excluded_move == NO_MOVE {
+        picker.prepare_root_order(board, &info.root_move_nodes[..], root_move_index);
+    }
 
     let mut best_move = NO_MOVE;
     let mut best_score = -INFINITY;
