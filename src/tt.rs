@@ -543,11 +543,15 @@ impl TT {
                 return;
             }
             // Same key: replace unless the stored entry is much deeper, from
-            // the same generation, and the new one is not exact.
+            // the same generation, and the new one is not exact. Also refuse
+            // same-generation QS (-1) or eval-only stub (-2) overwrites of a
+            // main-search entry (slot_depth >= 0): main search covers quiet
+            // moves, whereas QS is capture-only.
             let slot_depth = unpack_depth(slot_data);
             let slot_gen = unpack_generation(slot_data);
             let flag_is_exact = flag == TT_FLAG_EXACT;
-            if depth > slot_depth - 4 || gen != slot_gen || flag_is_exact {
+            let qs_over_main = depth < 0 && slot_depth >= 0 && gen == slot_gen;
+            if !qs_over_main && (depth > slot_depth - 4 || gen != slot_gen || flag_is_exact) {
                 let effective_move = if best_move == NO_MOVE {
                     unpack_move(slot_data)
                 } else {
@@ -1090,6 +1094,21 @@ mod tests {
         // Depth 19 > 20-4 = 16, so overwrite allowed.
         assert_eq!(e2.depth, 19);
         assert_eq!(e2.score, 999);
+    }
+
+    #[test]
+    fn tt_qs_and_stub_do_not_overwrite_same_gen_main_entry() {
+        let tt = TT::new(4);
+        let h = mk_hash(77);
+        tt.store(h, 1, 120, TT_FLAG_EXACT, 0x123, 80, true);
+        tt.store(h, -1, -50, TT_FLAG_UPPER, 0x456, 80, false);
+        tt.store(h, -2, -30000, TT_FLAG_UPPER, 0, 80, false);
+        let e = tt.probe(h);
+        assert!(e.hit);
+        assert_eq!(e.depth, 1);
+        assert_eq!(e.score, 120);
+        assert_eq!(e.flag, TT_FLAG_EXACT);
+        assert!(e.tt_pv);
     }
 
     /// A refused same-gen shallow write whose bound is disjoint from the deep
