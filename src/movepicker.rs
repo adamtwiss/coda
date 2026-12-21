@@ -911,16 +911,13 @@ impl MovePicker {
             // captures.
             let is_cap = board.is_capture(m);
             let score = if is_cap {
-                // Capture (possibly also a promotion): MVV-LVA + capture
-                // history. mvv_lva folds in the promotion material delta, so
-                // capture-promotions rank above ordinary captures.
-                //
-                // The (1<<20) base makes the capture band uncrossable: quiet
-                // history sums span ±80k, so a smaller offset lets a hot quiet
-                // outrank a fresh capture of the checker. The constant only
-                // has to dominate the mvv+captHist range, which still orders
-                // moves within the band.
-                (1 << 20) + mvv_lva(board, m) + capt_hist_score_static(board, history, m)
+                // SEE-split capture evasions: winning/even captures stay in the
+                // uncrossable +(1<<20) band ahead of quiets, while losing
+                // capture evasions (SEE < 0) drop into -(1<<20) below quiet
+                // evasions so safe king/block evasions run first (and do not
+                // get skipped in QS by a losing capture's non-mate score).
+                let base = if see_ge(board, m, 0) { 1 << 20 } else { -(1 << 20) };
+                base + mvv_lva(board, m) + capt_hist_score_static(board, history, m)
             } else if is_promotion(m) {
                 if flags == FLAG_PROMOTE_Q {
                     9000
