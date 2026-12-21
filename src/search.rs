@@ -6588,6 +6588,7 @@ fn negamax(
                 build_dirty_piece(mv, board.side_to_move, pc_moved_pt, pc_captured_pt, &board.castle_rooks, net)
             } else { DirtyPiece::recompute() };
 
+            info.tt.prefetch(board.key_after(mv));
             if let Some(acc) = &mut info.nnue_acc { acc.push(pc_dirty); }
         if info.threat_stack.active { info.threat_stack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
             if !board.make_move(mv) {
@@ -6598,7 +6599,6 @@ fn negamax(
                     if info.threat_stack.active {
                         info.threat_stack.absorb_deltas(board);
                     }
-            info.tt.prefetch(board.hash);
 
             // Record this move on the cont-hist context stack before recursing.
             // ProbCut was the only recursion site that skipped this; without it
@@ -8314,126 +8314,12 @@ fn quiescence_with_depth(
     let qs_checkers = checkers_for_node(info, board, ply as usize);
     let qs_in_check = qs_checkers != 0;
 
-    // When in check, generate all evasion moves using main MovePicker
-    // Full history scoring for quiet evasions
+    // When in check, dispatch to an out-of-line evasion loop so normal QS
+    // frames do not reserve the evasion MovePicker on the stack.
     if qs_in_check {
-        let qs_pinned = board.pinned();
-        let qs_prev_move = if !board.undo_stack.is_empty() {
-            board.undo_stack[board.undo_stack.len() - 1].mv
-        } else {
-            NO_MOVE
-        };
-        let qs_ph_idx = if !info.pawn_hist.is_empty() {
-            (board.pawn_hash as usize) % info.pawn_hist.len()
-        } else {
-            0
-        };
-        let qs_pawn_hist_ref = if !info.pawn_hist.is_empty() {
-            Some(&info.pawn_hist[qs_ph_idx] as &[[i16; 64]; crate::movepicker::CONT_PLANES])
-        } else {
-            None
-        };
-        let qs_enemy_attacks = board.attacks_by_color(
-            crate::types::flip_color(board.side_to_move)
+        return quiescence_evasions(
+            board, info, alpha, beta, ply, qs_depth, tt_move, qs_checkers, qs_pv_node, qs_pv_ply,
         );
-        let qs_safe_ply = (ply as usize).min(MAX_PLY - 1);
-        let mut evasion_picker = MovePicker::new_evasion(
-            tt_move, qs_safe_ply, qs_checkers, qs_pinned, &info.history, &info.cont, qs_prev_move, qs_pawn_hist_ref,
-            qs_enemy_attacks,
-            &info.ply_state,
-        );
-        let mut best_score = -INFINITY;
-        let mut best_move = NO_MOVE;
-        let mut move_count = 0i32;
-
-        loop {
-            let mv = evasion_picker.next(board);
-            if mv == NO_MOVE { break; }
-
-            // Skip quiet evasions once we have a non-losing score:
-            // SF searches quiet evasions only while still losing
-            // (it skips non-captures inside its !is_loss guard);
-            // Obsidian breaks after one quiet. Capture evasions always searched. The gate is
-            // only satisfiable after at least one legal move scored, so
-            // checkmate detection (move_count == 0) is unaffected.
-            let ev_is_cap = board.is_capture(mv);
-            if !ev_is_cap && !is_promotion(mv) && !is_loss(best_score) {
-                continue;
-            }
-
-            let qs_moved_pt = board.piece_type_at(move_from(mv));
-            let qs_captured_pt = board.captured_piece_type(mv);
-            let qs_dirty = if let Some(net) = info.nnue_net.as_deref() {
-                build_dirty_piece(mv, board.side_to_move, qs_moved_pt, qs_captured_pt, &board.castle_rooks, net)
-            } else { DirtyPiece::recompute() };
-
-            // Record on search stack so deeper QS evasion's MovePicker::new_evasion
-            // reads correct ply-1/ply-2 continuation-history context. Without
-            // this, QS evasion chains read stale moved_piece_stack from the
-            // ply at which main search entered QS.
-            if qs_safe_ply <= MAX_PLY {
-                let qs_mp = board.piece_at(move_from(mv));
-                if qs_mp != NO_PIECE {
-                    info.ply_state[qs_safe_ply].moved_piece = go_piece(qs_mp) as u8;
-                    info.ply_state[qs_safe_ply].moved_to = move_to(mv);
-                }
-            }
-
-            if let Some(acc) = &mut info.nnue_acc { acc.push(qs_dirty); }
-        if info.threat_stack.active { info.threat_stack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
-            if !board.make_move(mv) {
-                if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
-        if info.threat_stack.active { info.threat_stack.pop(); }
-                continue;
-            }
-                    if info.threat_stack.active {
-                        info.threat_stack.absorb_deltas(board);
-                    }
-            info.tt.prefetch(board.hash);
-            move_count += 1;
-
-            let score = -quiescence_with_depth(board, info, -beta, -alpha, ply + 1, qs_depth + 1);
-            board.unmake_move();
-            if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
-        if info.threat_stack.active { info.threat_stack.pop(); }
-
-            if info.stop.load(Ordering::Relaxed) {
-                return 0;
-            }
-
-            if score > best_score {
-                best_score = score;
-                best_move = mv;
-            }
-            if score > alpha {
-                alpha = score;
-                qs_update_pv(info, qs_pv_node, qs_pv_ply, mv);
-                if score >= beta {
-                    break;
-                }
-            }
-        }
-
-        // Checkmate detection
-        if move_count == 0 {
-            return -MATE_SCORE + ply;
-        }
-
-        // Store in TT (skip if stopped — partial QS results corrupt TT).
-        // Never EXACT: a QS score is an approximation (children are
-        // captures-only subtrees), and EXACT entries satisfy unconditional
-        // EXACT cutoffs and the stand-pat refinement at full confidence.
-        // SF/Obsidian all store only LOWER/UPPER in QS.
-        let store_score = score_to_tt(best_score, ply);
-        let flag = if best_score >= beta {
-            TT_FLAG_LOWER
-        } else {
-            TT_FLAG_UPPER
-        };
-        if FEAT_TT_STORE.load(Ordering::Relaxed) && !info.stop.load(Ordering::Relaxed) {
-            info.tt.store(board.hash, -1, store_score, flag, best_move, -INFINITY, false);
-        }
-        return best_score;
     }
 
     // Stand pat - evaluate the current position (only when not in check)
@@ -8546,100 +8432,91 @@ fn quiescence_with_depth(
         return best_score;
     }
 
-    let qs_pinned = board.pinned();
+    quiescence_captures(
+        board, info, alpha, beta, ply, qs_depth, tt_move, qs_checkers,
+        raw_stand_pat, stand_pat, best_score, qs_pv_node, qs_pv_ply,
+    )
+}
 
-    // Use main MovePicker in quiescence mode.
-    // This partitions captures into good (SEE>=0) and bad, and uses staged ordering.
-    let mut picker = MovePicker::new_quiescence(tt_move, &info.history, &info.cont, qs_checkers, qs_pinned);
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn quiescence_evasions(
+    board: &mut Board,
+    info: &mut SearchInfo,
+    mut alpha: i32,
+    beta: i32,
+    ply: i32,
+    qs_depth: i32,
+    tt_move: Move,
+    qs_checkers: Bitboard,
+    qs_pv_node: bool,
+    qs_pv_ply: usize,
+) -> i32 {
+    let qs_pinned = board.pinned();
+    let qs_prev_move = if !board.undo_stack.is_empty() {
+        board.undo_stack[board.undo_stack.len() - 1].mv
+    } else {
+        NO_MOVE
+    };
+    let qs_ph_idx = if !info.pawn_hist.is_empty() {
+        (board.pawn_hash as usize) % info.pawn_hist.len()
+    } else {
+        0
+    };
+    let qs_pawn_hist_ref = if !info.pawn_hist.is_empty() {
+        Some(&info.pawn_hist[qs_ph_idx] as &[[i16; 64]; crate::movepicker::CONT_PLANES])
+    } else {
+        None
+    };
+    let qs_enemy_attacks = board.attacks_by_color(
+        crate::types::flip_color(board.side_to_move)
+    );
+    let qs_safe_ply = (ply as usize).min(MAX_PLY - 1);
+    let mut evasion_picker = MovePicker::new_evasion(
+        tt_move, qs_safe_ply, qs_checkers, qs_pinned, &info.history, &info.cont, qs_prev_move, qs_pawn_hist_ref,
+        qs_enemy_attacks,
+        &info.ply_state,
+    );
+    let mut best_score = -INFINITY;
     let mut best_move = NO_MOVE;
-    let mut qs_move_count = 0i32;
-    let qs_max_caps = tp(&QS_MAX_CAPTURES);
+    let mut move_count = 0i32;
 
     loop {
-        let mv = picker.next(board);
+        let mv = evasion_picker.next(board);
         if mv == NO_MOVE { break; }
 
-        // Legality: every other move loop (negamax, QS evasions, probcut)
-        // filters illegal moves; this one didn't. A capture by an absolutely
-        // pinned piece passes make_move (which only rejects king captures),
-        // and the child's refutation — capturing the king — is then blocked
-        // by that same guard, so the illegal capture scores as winning.
-        // SEE can't catch it (it deliberately ignores pins).
-        if !board.is_legal(mv, qs_pinned, qs_checkers) {
+        let ev_is_cap = board.is_capture(mv);
+        if !ev_is_cap && !is_promotion(mv) && !is_loss(best_score) {
             continue;
         }
 
-        // Move-count budget: count only SEARCHED moves. Incrementing before
-        // delta/SEE pruning lets pruned moves consume budget, and SPSA then
-        // pushes the cap so high the feature is effectively off. Consensus
-        // gates: only while best_score isn't a loss (SF's
-        // is_loss(futilityBase) / Obsidian's TB_LOSS gate), promotions exempt
-        // (SF). `continue`, not `break`, so later promotions still get
-        // through — also the SF form.
-        if qs_move_count >= qs_max_caps
-            && !is_loss(best_score)
-            && !is_promotion(mv)
-        {
-            continue;
-        }
-
-        // Delta pruning: skip captures that can't possibly raise alpha
-        if !is_promotion(mv) {
-            let cap_to = move_to(mv);
-            let cap_pt = if move_flags(mv) == FLAG_EN_PASSANT {
-                PAWN
-            } else {
-                board.piece_type_at(cap_to)
-            };
-            if cap_pt != NO_PIECE_TYPE && (cap_pt as usize) < 6 {
-                let delta_val = stand_pat + see_value(cap_pt) * tp(&SEE_MATERIAL_SCALE) / 100 + tp(&QS_DELTA_MARGIN);
-                if delta_val <= alpha {
-                    // Fail-soft: delta_val is an upper bound on what this
-                    // capture could achieve; raise best_score to it so the returned
-                    // UPPER bound reflects it (all 5 value-prune references do this).
-                    // delta_val <= alpha, so best_score stays <= alpha — no cutoff.
-                    best_score = best_score.max(delta_val);
-                    continue;
-                }
-            }
-        }
-
-        // Skip bad captures (SEE below threshold)
-        // Negative threshold allows slightly losing captures (e.g. BxN);
-        // the value is a Coda tunable on our pawn=100 SEE scale.
-        if !see_ge(board, mv, tp(&QS_SEE_THRESHOLD)) {
-            continue;
-        }
-
-        // Build lazy NNUE update
         let qs_moved_pt = board.piece_type_at(move_from(mv));
         let qs_captured_pt = board.captured_piece_type(mv);
         let qs_dirty = if let Some(net) = info.nnue_net.as_deref() {
             build_dirty_piece(mv, board.side_to_move, qs_moved_pt, qs_captured_pt, &board.castle_rooks, net)
         } else { DirtyPiece::recompute() };
 
-        // Record on search stack — same reason as the evasion path above.
-        {
-            let qs_idx = (ply as usize).min(MAX_PLY - 1);
+        if qs_safe_ply <= MAX_PLY {
             let qs_mp = board.piece_at(move_from(mv));
             if qs_mp != NO_PIECE {
-                info.ply_state[qs_idx].moved_piece = go_piece(qs_mp) as u8;
-                info.ply_state[qs_idx].moved_to = move_to(mv);
+                info.ply_state[qs_safe_ply].moved_piece = go_piece(qs_mp) as u8;
+                info.ply_state[qs_safe_ply].moved_to = move_to(mv);
             }
         }
 
+        info.tt.prefetch(board.key_after(mv));
         if let Some(acc) = &mut info.nnue_acc { acc.push(qs_dirty); }
         if info.threat_stack.active { info.threat_stack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
         if !board.make_move(mv) {
             if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
-        if info.threat_stack.active { info.threat_stack.pop(); }
+            if info.threat_stack.active { info.threat_stack.pop(); }
             continue;
         }
-        qs_move_count += 1;
         if info.threat_stack.active {
             info.threat_stack.absorb_deltas(board);
         }
-        info.tt.prefetch(board.hash);
+        move_count += 1;
+
         let score = -quiescence_with_depth(board, info, -beta, -alpha, ply + 1, qs_depth + 1);
         board.unmake_move();
         if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
@@ -8662,8 +8539,10 @@ fn quiescence_with_depth(
         }
     }
 
-    // Store in TT (skip if stopped — partial QS results corrupt TT).
-    // Never EXACT — see the note at the evasion-path store above.
+    if move_count == 0 {
+        return -MATE_SCORE + ply;
+    }
+
     let store_score = score_to_tt(best_score, ply);
     let flag = if best_score >= beta {
         TT_FLAG_LOWER
@@ -8671,13 +8550,128 @@ fn quiescence_with_depth(
         TT_FLAG_UPPER
     };
     if FEAT_TT_STORE.load(Ordering::Relaxed) && !info.stop.load(Ordering::Relaxed) {
-        // Store the halfmove-INDEPENDENT value so later probes at a
-        // different halfmove get a correct scale — see the doc comment
-        // in `SearchInfo::eval`.
+        info.tt.store(board.hash, -1, store_score, flag, best_move, -INFINITY, false);
+    }
+    best_score
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn quiescence_captures(
+    board: &mut Board,
+    info: &mut SearchInfo,
+    mut alpha: i32,
+    beta: i32,
+    ply: i32,
+    qs_depth: i32,
+    tt_move: Move,
+    qs_checkers: Bitboard,
+    raw_stand_pat: i32,
+    stand_pat: i32,
+    mut best_score: i32,
+    qs_pv_node: bool,
+    qs_pv_ply: usize,
+) -> i32 {
+    let qs_pinned = board.pinned();
+    let mut picker = crate::movepicker::QsCapturePicker::new(tt_move, &info.history, qs_checkers, qs_pinned);
+    let mut best_move = NO_MOVE;
+    let mut qs_move_count = 0i32;
+    let qs_max_caps = tp(&QS_MAX_CAPTURES);
+
+    loop {
+        let mv = picker.next(board);
+        if mv == NO_MOVE { break; }
+
+        if !board.is_legal(mv, qs_pinned, qs_checkers) {
+            continue;
+        }
+
+        if qs_move_count >= qs_max_caps
+            && !is_loss(best_score)
+            && !is_promotion(mv)
+        {
+            continue;
+        }
+
+        if !is_promotion(mv) {
+            let cap_to = move_to(mv);
+            let cap_pt = if move_flags(mv) == FLAG_EN_PASSANT {
+                PAWN
+            } else {
+                board.piece_type_at(cap_to)
+            };
+            if cap_pt != NO_PIECE_TYPE && (cap_pt as usize) < 6 {
+                let delta_val = stand_pat + see_value(cap_pt) * tp(&SEE_MATERIAL_SCALE) / 100 + tp(&QS_DELTA_MARGIN);
+                if delta_val <= alpha {
+                    best_score = best_score.max(delta_val);
+                    continue;
+                }
+            }
+        }
+
+        if !see_ge(board, mv, tp(&QS_SEE_THRESHOLD)) {
+            continue;
+        }
+
+        let qs_moved_pt = board.piece_type_at(move_from(mv));
+        let qs_captured_pt = board.captured_piece_type(mv);
+        let qs_dirty = if let Some(net) = info.nnue_net.as_deref() {
+            build_dirty_piece(mv, board.side_to_move, qs_moved_pt, qs_captured_pt, &board.castle_rooks, net)
+        } else { DirtyPiece::recompute() };
+
+        {
+            let qs_idx = (ply as usize).min(MAX_PLY - 1);
+            let qs_mp = board.piece_at(move_from(mv));
+            if qs_mp != NO_PIECE {
+                info.ply_state[qs_idx].moved_piece = go_piece(qs_mp) as u8;
+                info.ply_state[qs_idx].moved_to = move_to(mv);
+            }
+        }
+
+        info.tt.prefetch(board.key_after(mv));
+        if let Some(acc) = &mut info.nnue_acc { acc.push(qs_dirty); }
+        if info.threat_stack.active { info.threat_stack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
+        if !board.make_move(mv) {
+            if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
+            if info.threat_stack.active { info.threat_stack.pop(); }
+            continue;
+        }
+        qs_move_count += 1;
+        if info.threat_stack.active {
+            info.threat_stack.absorb_deltas(board);
+        }
+        let score = -quiescence_with_depth(board, info, -beta, -alpha, ply + 1, qs_depth + 1);
+        board.unmake_move();
+        if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
+        if info.threat_stack.active { info.threat_stack.pop(); }
+
+        if info.stop.load(Ordering::Relaxed) {
+            return 0;
+        }
+
+        if score > best_score {
+            best_score = score;
+            best_move = mv;
+        }
+        if score > alpha {
+            alpha = score;
+            qs_update_pv(info, qs_pv_node, qs_pv_ply, mv);
+            if score >= beta {
+                break;
+            }
+        }
+    }
+
+    let store_score = score_to_tt(best_score, ply);
+    let flag = if best_score >= beta {
+        TT_FLAG_LOWER
+    } else {
+        TT_FLAG_UPPER
+    };
+    if FEAT_TT_STORE.load(Ordering::Relaxed) && !info.stop.load(Ordering::Relaxed) {
         info.tt.store(board.hash, -1, store_score, flag, best_move, raw_stand_pat, false);
     }
 
-    // QS beta blending, regardless of node type (see the stand-pat exit).
     if best_score >= beta && !is_decisive(best_score) {
         return (best_score + beta) / 2;
     }
