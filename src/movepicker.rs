@@ -32,7 +32,7 @@ pub type Threats = u64;
 /// different trees (sharing all three lost 16 Elo, #3590), whereas the
 /// continuation table is move-pattern knowledge that every thread can reuse.
 pub struct ContHist {
-    pub t: [[[[std::sync::atomic::AtomicI16; 64]; 13]; 64]; CONT_PLANES],
+    pub t: [[[[std::sync::atomic::AtomicI16; 64]; CONT_PLANES]; 64]; CONT_PLANES],
 }
 
 impl ContHist {
@@ -67,18 +67,17 @@ pub struct History {
     /// at 64 KB the table alone exceeded L1D; perf showed that read as the
     /// hottest cache-miss site in `next_slow`.
     pub main: [[[[i16; 64]; 64]; 2]; 2],
-    /// Capture history: [piece 1-12][to][captured_type 0-6]
-    /// piece uses 1-12 indexing (slot 0 unused).
+    /// Capture history: [piece 0-11][to][captured_type 0-6]
     /// captured_type uses 0-6 scheme (0=empty, 1=pawn, ..., 6=king).
     /// int16 values (i32 causes different gravity behavior).
-    pub capture: [[[i16; 7]; 64]; 13],
+    pub capture: [[[i16; 7]; 64]; CONT_PLANES],
 }
 
 /// All-zero stand-ins for a continuation plane / pawn-history row that does
 /// not exist at this node (see `generate_and_score_quiets`).
-static ZERO_CONT_PLANE: [[std::sync::atomic::AtomicI16; 64]; 13] =
-    [const { [const { std::sync::atomic::AtomicI16::new(0) }; 64] }; 13];
-static ZERO_PAWN_PLANE: [[i16; 64]; 13] = [[0; 64]; 13];
+static ZERO_CONT_PLANE: [[std::sync::atomic::AtomicI16; 64]; CONT_PLANES] =
+    [const { [const { std::sync::atomic::AtomicI16::new(0) }; 64] }; CONT_PLANES];
+static ZERO_PAWN_PLANE: [[i16; 64]; CONT_PLANES] = [[0; 64]; CONT_PLANES];
 
 impl History {
     /// Get main history score for a move given enemy threat bitboard.
@@ -119,7 +118,7 @@ impl History {
 
     pub fn clear(&mut self) {
         self.main = [[[[0; 64]; 64]; 2]; 2];
-        self.capture = [[[0i16; 7]; 64]; 13];
+        self.capture = [[[0i16; 7]; 64]; CONT_PLANES];
     }
 
     /// Copy all table contents from `src`. Used to seed Lazy SMP
@@ -211,16 +210,14 @@ impl History {
 /// (or `cont_hist.len()`), never a literal `13`: a plane-count change that
 /// missed even one hardcoded site would silently drop writes into the new
 /// planes rather than failing loudly.
-pub const CONT_PLANES: usize = 13;
+pub const CONT_PLANES: usize = 12;
 
-/// Map a Coda piece (0-11, color*6+pt) to history piece index (1-12).
-/// White 1-6 (Pawn..King), Black 7-12 (Pawn..King).
-/// Coda: White 0-5, Black 6-11.
-/// Mapping: coda_piece + 1.
+/// Map a Coda piece (0-11, color*6+pt) to packed history piece index (0-11).
+/// NO_PIECE (12) is the out-of-range sentinel on the per-ply move stack.
 #[inline(always)]
 pub fn go_piece(p: Piece) -> usize {
     debug_assert!(p < 12, "go_piece called with NO_PIECE");
-    (p + 1) as usize
+    p as usize
 }
 
 /// Map a piece type (0-5: PAWN..KING) to captured type index (1-6).
@@ -267,8 +264,8 @@ pub struct MovePicker {
     history: *const History,
     // Continuation history sub-table pointers at plies 1, 2, 4, 6 back.
     // cont_hist_subs[0] = ply-1 (3x weight), [1] = ply-2 (3x), [2] = ply-4 (1x), [3] = ply-6 (1x)
-    cont_hist_subs: [Option<*const [[std::sync::atomic::AtomicI16; 64]; 13]>; 4],
-    pawn_hist_ptr: Option<*const [[i16; 64]; 13]>,
+    cont_hist_subs: [Option<*const [[std::sync::atomic::AtomicI16; 64]; CONT_PLANES]>; 4],
+    pawn_hist_ptr: Option<*const [[i16; 64]; CONT_PLANES]>,
     // Main moves list and scores.
     moves: MoveList,
     /// Scores parallel to `moves`. `[MaybeUninit<i32>; 256]` rather than
@@ -323,28 +320,24 @@ impl MovePicker {
         history: &History,
         cont: &ContHist,
         _prev_move: Move,
-        pawn_hist: Option<&[[i16; 64]; 13]>,
+        pawn_hist: Option<&[[i16; 64]; CONT_PLANES]>,
         threats: Threats,
-        moved_piece_stack: &[u8],
-        moved_to_stack: &[u8],
+        ply_stack: &[crate::search::PlyState],
     ) -> Self {
-        // Get continuation history sub-table pointers at plies 1, 2, 4, 6 back.
-        // Uses moved_piece_stack for correct piece lookup (avoids stale board.piece_at).
-        // Upper-bound guard: callers (search + qsearch) should clamp ply but
-        // we defend here too — indexing out of range panics the search thread.
-        let mut cont_hist_subs: [Option<*const [[std::sync::atomic::AtomicI16; 64]; 13]>; 4] = [None; 4];
+        let mut cont_hist_subs: [Option<*const [[std::sync::atomic::AtomicI16; 64]; CONT_PLANES]>; 4] = [None; 4];
         let offsets = [1usize, 2, 4, 6];
         for (i, &off) in offsets.iter().enumerate() {
-            if ply >= off && ply - off < moved_piece_stack.len() && ply - off < moved_to_stack.len() {
-                let prior_piece = moved_piece_stack[ply - off] as usize;
-                let prior_to = moved_to_stack[ply - off] as usize;
-                if prior_piece > 0 && prior_piece < CONT_PLANES && prior_to < 64 {
-                    cont_hist_subs[i] = Some(&cont.t[prior_piece][prior_to] as *const [[std::sync::atomic::AtomicI16; 64]; 13]);
+            if ply >= off && ply - off < ply_stack.len() {
+                let st = &ply_stack[ply - off];
+                let prior_piece = st.moved_piece as usize;
+                let prior_to = st.moved_to as usize;
+                if prior_piece < CONT_PLANES && prior_to < 64 {
+                    cont_hist_subs[i] = Some(&cont.t[prior_piece][prior_to] as *const [[std::sync::atomic::AtomicI16; 64]; CONT_PLANES]);
                 }
             }
         }
 
-        let pawn_hist_ptr = pawn_hist.map(|ph| ph as *const [[i16; 64]; 13]);
+        let pawn_hist_ptr = pawn_hist.map(|ph| ph as *const [[i16; 64]; CONT_PLANES]);
 
         MovePicker {
             stage: Stage::TTMove,
@@ -424,28 +417,24 @@ impl MovePicker {
         history: &History,
         cont: &ContHist,
         _prev_move: Move,
-        pawn_hist: Option<&[[i16; 64]; 13]>,
+        pawn_hist: Option<&[[i16; 64]; CONT_PLANES]>,
         threats: Threats,
-        moved_piece_stack: &[u8],
-        moved_to_stack: &[u8],
+        ply_stack: &[crate::search::PlyState],
     ) -> Self {
-        // Build cont-hist pointers for evasion (same as main picker).
-        // Also guard the upper bound: qsearch can deepen past MAX_PLY via
-        // evasion chains, and the caller's clamp might be missed — indexing
-        // moved_piece_stack with ply >= len panics the search thread.
-        let mut cont_hist_subs: [Option<*const [[std::sync::atomic::AtomicI16; 64]; 13]>; 4] = [None; 4];
+        let mut cont_hist_subs: [Option<*const [[std::sync::atomic::AtomicI16; 64]; CONT_PLANES]>; 4] = [None; 4];
         let offsets = [1usize, 2, 4, 6];
         for (i, &off) in offsets.iter().enumerate() {
-            if ply >= off && ply - off < moved_piece_stack.len() && ply - off < moved_to_stack.len() {
-                let prior_piece = moved_piece_stack[ply - off] as usize;
-                let prior_to = moved_to_stack[ply - off] as usize;
-                if prior_piece > 0 && prior_piece < CONT_PLANES && prior_to < 64 {
-                    cont_hist_subs[i] = Some(&cont.t[prior_piece][prior_to] as *const [[std::sync::atomic::AtomicI16; 64]; 13]);
+            if ply >= off && ply - off < ply_stack.len() {
+                let st = &ply_stack[ply - off];
+                let prior_piece = st.moved_piece as usize;
+                let prior_to = st.moved_to as usize;
+                if prior_piece < CONT_PLANES && prior_to < 64 {
+                    cont_hist_subs[i] = Some(&cont.t[prior_piece][prior_to] as *const [[std::sync::atomic::AtomicI16; 64]; CONT_PLANES]);
                 }
             }
         }
 
-        let pawn_hist_ptr = pawn_hist.map(|ph| ph as *const [[i16; 64]; 13]);
+        let pawn_hist_ptr = pawn_hist.map(|ph| ph as *const [[i16; 64]; CONT_PLANES]);
 
         MovePicker {
             stage: Stage::EvasionTTMove,
@@ -792,12 +781,12 @@ impl MovePicker {
         let threat_sq = self.threat_sq;
         let checking_sqs = self.checking_sqs;
         let main_4d = crate::search::FEAT_4D_HISTORY.load(Ordering::Relaxed);
-        let cont_planes: [&[[std::sync::atomic::AtomicI16; 64]; 13]; 4] =
+        let cont_planes: [&[[std::sync::atomic::AtomicI16; 64]; CONT_PLANES]; 4] =
             std::array::from_fn(|k| match self.cont_hist_subs[k] {
                 Some(sub_ptr) => unsafe { &*sub_ptr },
                 None => &ZERO_CONT_PLANE,
             });
-        let pawn_plane: &[[i16; 64]; 13] = match self.pawn_hist_ptr {
+        let pawn_plane: &[[i16; 64]; CONT_PLANES] = match self.pawn_hist_ptr {
             Some(ph_ptr) => unsafe { &*ph_ptr },
             None => &ZERO_PAWN_PLANE,
         };
@@ -1912,7 +1901,7 @@ mod cont_hist_symmetry_tests {
         init();
         let board = Board::from_fen("r1bqkb1r/pp3ppp/2n1pn2/2pp4/3P4/2P1PN2/PP1N1PPP/R1BQK2R w KQkq - 0 6");
         let ply = 7usize;
-        for plane in 1..CONT_PLANES {
+        for plane in 0..CONT_PLANES {
             for &prior_to in &[0usize, 27, 63] {
                 let h = History::boxed_zeroed();
                 let c = ContHist::shared_zeroed();
@@ -1921,14 +1910,13 @@ mod cont_hist_symmetry_tests {
                 let sentinel = (plane as i16) * 100 + prior_to as i16 + 1;
                 c.t[plane][prior_to][3][17].store(sentinel, std::sync::atomic::Ordering::Relaxed);
 
-                let mut mps = [0u8; 64];
-                let mut mts = [0u8; 64];
-                mps[ply - 1] = plane as u8;
-                mts[ply - 1] = prior_to as u8;
+                let mut ps = [crate::search::PlyState::EMPTY; 64];
+                ps[ply - 1].moved_piece = plane as u8;
+                ps[ply - 1].moved_to = prior_to as u8;
 
                 let mp = MovePicker::new(
                     &board, NO_MOVE, ply, 0, 0, &h, &c, NO_MOVE, None,
-                    Default::default(), &mps, &mts,
+                    Default::default(), &ps,
                 );
 
                 let sub = mp.cont_hist_subs[0].unwrap_or_else(|| panic!(
@@ -1941,19 +1929,18 @@ mod cont_hist_symmetry_tests {
         }
     }
 
-    /// The null-move sentinel (piece 0) must never select a plane — otherwise a
-    /// null move would share plane 0 with real moves.
+    /// The null-move sentinel (NO_PIECE) must never select a plane — otherwise a
+    /// null move would share a plane with real moves.
     #[test]
     fn null_sentinel_selects_no_plane() {
         init();
         let board = Board::from_fen("r1bqkb1r/pp3ppp/2n1pn2/2pp4/3P4/2P1PN2/PP1N1PPP/R1BQK2R w KQkq - 0 6");
         let h = History::boxed_zeroed();
         let c = ContHist::shared_zeroed();
-        let mps = [0u8; 64];
-        let mts = [0u8; 64];
+        let ps = [crate::search::PlyState::EMPTY; 64];
         let mp = MovePicker::new(
             &board, NO_MOVE, 7, 0, 0, &h, &c, NO_MOVE, None,
-            Default::default(), &mps, &mts,
+            Default::default(), &ps,
         );
         assert!(mp.cont_hist_subs[0].is_none(), "null sentinel must not select a plane");
     }
@@ -1972,11 +1959,10 @@ mod quiet_check_bonus_tests {
         let board = Board::from_fen(fen);
         let h = History::boxed_zeroed();
         let c = ContHist::shared_zeroed();
-        let mps = [0u8; 64];
-        let mts = [0u8; 64];
+        let ps = [crate::search::PlyState::EMPTY; 64];
         let mut mp = MovePicker::new(
             &board, NO_MOVE, 0, board.checkers(), board.pinned(), &h, &c, NO_MOVE, None,
-            Default::default(), &mps, &mts,
+            Default::default(), &ps,
         );
         mp.generate_and_score_quiets(&board);
         (0..mp.moves.len)
