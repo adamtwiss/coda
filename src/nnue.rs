@@ -5405,7 +5405,7 @@ impl NNUENet {
         let empty_threat = &[][..];
         let stm_idx = stm as usize;
         let ntm_idx = (stm ^ 1) as usize;
-        let (t_stm, t_ntm) = if self.has_threats && acc.current().threat_accurate[stm_idx] && acc.current().threat_accurate[ntm_idx] {
+        let (t_stm, t_ntm) = if self.has_threats && acc.legacy_threats_accurate(stm_idx, ntm_idx) {
             if stm == WHITE {
                 (acc.threat_white(), acc.threat_black())
             } else {
@@ -5725,24 +5725,46 @@ impl DirtyPiece {
     }
 }
 
-/// Per-ply accumulator entry. The PSQ i16 accumulator data itself lives in
-/// the separate `AccDataStack` (one contiguous Box<[i16]> for the whole
-/// stack, see below) — `AccEntry` holds only the per-ply bookkeeping:
-/// accuracy flags, the dirty-piece delta, and the threat-feature delta
-/// list for incremental threat updates. `threat_deltas` is a `Vec`
-/// (heap-allocated, not an inline array); a prior layout had inline i16
-/// accumulator arrays directly in `AccEntry` (see `AccDataStack`'s doc
-/// below for why that was replaced), but that's no longer what this
-/// struct holds.
-#[repr(C, align(64))]
+/// Per-ply accumulator entry (compact: 4 plies per cache line). The PSQ i16
+/// accumulator data itself lives in `AccDataStack`, and legacy standalone
+/// threat bookkeeping lives in a lazily-allocated side struct so production
+/// search (which uses `ThreatStack` + fused `psq`) never pays cache footprint
+/// or memory for unused threat fields.
 pub struct AccEntry {
     psq_accurate: [bool; 2],
     dirty: DirtyPiece,
-    pub threat_accurate: [bool; 2], // per-perspective [WHITE, BLACK]
-    pub threat_deltas: Vec<crate::threats::RawThreatDelta>,
-    pub threat_move: Move, // the move that produced this ply (for king mirror check)
-    pub threat_moved_pt: u8, // piece type that moved
-    pub threat_moved_color: Color, // color that moved
+}
+
+struct LegacyThreatEntry {
+    accurate: [bool; 2],
+    deltas: Vec<crate::threats::RawThreatDelta>,
+    mv: Move,
+    moved_pt: u8,
+    moved_color: Color,
+}
+
+struct LegacyThreatState {
+    entries: Vec<LegacyThreatEntry>,
+    data: AccDataStack,
+}
+
+impl LegacyThreatState {
+    fn new(hidden_size: usize) -> Self {
+        let mut entries = Vec::with_capacity(ACC_STACK_PLIES);
+        for _ in 0..ACC_STACK_PLIES {
+            entries.push(LegacyThreatEntry {
+                accurate: [false; 2],
+                deltas: Vec::new(),
+                mv: NO_MOVE,
+                moved_pt: NO_PIECE_TYPE,
+                moved_color: WHITE,
+            });
+        }
+        Self {
+            entries,
+            data: AccDataStack::new(hidden_size),
+        }
+    }
 }
 
 const ACC_STACK_PLIES: usize = 256;
@@ -5872,8 +5894,9 @@ pub struct NNUEAccumulator {
     /// PSQ accumulator data — one contiguous Box per stack. Layout:
     /// `psq.data[ply * 2 * h + persp * h + j]`. See AccDataStack.
     pub psq: AccDataStack,
-    /// Threat accumulator data — same shape as psq.
-    pub threat: AccDataStack,
+    /// Legacy standalone threat state, lazily allocated only by tests/helpers
+    /// that call `recompute_threats_if_needed` / `store_threat_deltas`.
+    legacy_threat: Option<Box<LegacyThreatState>>,
     top: usize,
     hidden_size: usize,
     /// Finny table: flat [perspective * FINNY_STRIDE_PER_PERSPECTIVE + bucket * 2 + mirror]
@@ -5909,11 +5932,6 @@ impl NNUEAccumulator {
             stack.push(AccEntry {
                 psq_accurate: [false; 2],
                 dirty: DirtyPiece::recompute(),
-                threat_accurate: [false; 2],
-                threat_deltas: Vec::new(),
-                threat_move: NO_MOVE,
-                threat_moved_pt: NO_PIECE_TYPE,
-                threat_moved_color: WHITE,
             });
         }
         // Build finny table (flat array)
@@ -5928,7 +5946,7 @@ impl NNUEAccumulator {
         NNUEAccumulator {
             stack,
             psq: AccDataStack::new(hidden_size),
-            threat: AccDataStack::new(hidden_size),
+            legacy_threat: None,
             top: 0,
             hidden_size,
             finny,
@@ -5983,39 +6001,57 @@ impl NNUEAccumulator {
     /// search.
     pub fn invalidate_for_bench(&mut self) {
         self.stack[self.top].psq_accurate = [false; 2];
-        self.stack[self.top].threat_accurate = [false; 2];
+        if let Some(lt) = &mut self.legacy_threat {
+            lt.entries[self.top].accurate = [false; 2];
+        }
         for entry in self.finny.iter_mut() {
             entry.valid = false;
         }
     }
 
+    fn ensure_legacy_threat(&mut self) -> &mut LegacyThreatState {
+        let h = self.hidden_size;
+        self.legacy_threat.get_or_insert_with(|| Box::new(LegacyThreatState::new(h)))
+    }
+
+    #[inline]
+    pub fn legacy_threats_accurate(&self, stm_idx: usize, ntm_idx: usize) -> bool {
+        match &self.legacy_threat {
+            Some(lt) => lt.entries[self.top].accurate[stm_idx] && lt.entries[self.top].accurate[ntm_idx],
+            None => false,
+        }
+    }
+
     pub fn prev_threat_computed(&self) -> bool {
-        self.top > 0 && self.stack[self.top - 1].threat_accurate[0] && self.stack[self.top - 1].threat_accurate[1]
+        self.top > 0
+            && self.legacy_threat.as_ref().is_some_and(|lt| {
+                lt.entries[self.top - 1].accurate[0] && lt.entries[self.top - 1].accurate[1]
+            })
     }
 
     pub fn set_threat_deltas(&mut self, deltas: Vec<crate::threats::RawThreatDelta>) {
-        self.stack[self.top].threat_deltas = deltas;
+        let top = self.top;
+        self.ensure_legacy_threat().entries[top].deltas = deltas;
     }
 
     /// Copy threat deltas from board into current stack entry.
     /// Must be called after push() and after board.make_move().
     pub fn store_threat_deltas(&mut self, board: &mut crate::board::Board) {
         if board.generate_threat_deltas {
-            let entry = &mut self.stack[self.top];
-            // Swap deltas from board into stack entry (avoids copy, board gets the old buffer)
-            std::mem::swap(&mut entry.threat_deltas, &mut board.threat_deltas);
-            // Store move info for king mirror check
+            let top = self.top;
+            let entry = &mut self.ensure_legacy_threat().entries[top];
+            std::mem::swap(&mut entry.deltas, &mut board.threat_deltas);
             let undo_len = board.undo_stack.len();
             if undo_len > 0 {
                 let undo = &board.undo_stack[undo_len - 1];
-                entry.threat_move = undo.mv;
+                entry.mv = undo.mv;
                 if undo.mv != NO_MOVE {
                     let to = move_to(undo.mv);
-                    entry.threat_moved_pt = board.mailbox[to as usize];
-                    entry.threat_moved_color = flip_color(board.side_to_move); // side that moved
+                    entry.moved_pt = board.mailbox[to as usize];
+                    entry.moved_color = flip_color(board.side_to_move);
                 } else {
-                    entry.threat_moved_pt = NO_PIECE_TYPE;
-                    entry.threat_moved_color = WHITE;
+                    entry.moved_pt = NO_PIECE_TYPE;
+                    entry.moved_color = WHITE;
                 }
             }
         }
@@ -6033,11 +6069,15 @@ impl NNUEAccumulator {
     /// sites should go through `forward_with_threats` which handles the
     /// dispatch.
     pub fn threat_white(&self) -> &[i16] {
-        self.threat.view(self.top, WHITE as usize)
+        self.legacy_threat.as_ref()
+            .expect("threat_white called without legacy threat state")
+            .data.view(self.top, WHITE as usize)
     }
 
     pub fn threat_black(&self) -> &[i16] {
-        self.threat.view(self.top, BLACK as usize)
+        self.legacy_threat.as_ref()
+            .expect("threat_black called without legacy threat state")
+            .data.view(self.top, BLACK as usize)
     }
 
     /// Get the current accumulator entry for reading.
@@ -6096,40 +6136,34 @@ impl NNUEAccumulator {
             "recompute_threats_if_needed does not carry pawn-pair deltas; the \
              production path is ThreatStack::ensure_computed");
         if !net.has_threats { return; }
-        if self.stack[self.top].threat_accurate[0] && self.stack[self.top].threat_accurate[1] { return; }
+        let top = self.top;
         let h = self.hidden_size;
+        let lt = self.ensure_legacy_threat();
+        if lt.entries[top].accurate[0] && lt.entries[top].accurate[1] { return; }
 
-        // Profile: 90.5% incremental (chain=1.1), 9.5% full recompute.
-        // Per-eval cost ~5µs weighted average.
-
-        // Walk back to find nearest ancestor with computed threats.
-        // Then verify the entire chain from ancestor to top has no king e-file crossings.
         let mut ancestor: Option<usize> = None;
-        'walk: for i in (0..self.top).rev() {
-            if self.stack[i].threat_accurate[0] && self.stack[i].threat_accurate[1] {
-                // Found ancestor. Now check the chain i+1..=self.top for king crossings.
-                for j in (i + 1)..=self.top {
-                    let entry = &self.stack[j];
-                    if entry.threat_move == NO_MOVE { continue; } // null move, safe
-                    if entry.threat_deltas.is_empty() && entry.threat_move != NO_MOVE {
-                        // Real move but no deltas — can't replay
+        'walk: for i in (0..top).rev() {
+            if lt.entries[i].accurate[0] && lt.entries[i].accurate[1] {
+                for j in (i + 1)..=top {
+                    let entry = &lt.entries[j];
+                    if entry.mv == NO_MOVE { continue; }
+                    if entry.deltas.is_empty() && entry.mv != NO_MOVE {
                         break 'walk;
                     }
-                    if entry.threat_moved_pt == KING {
-                        let from = move_from(entry.threat_move);
-                        let to = move_to(entry.threat_move);
+                    if entry.moved_pt == KING {
+                        let from = move_from(entry.mv);
+                        let to = move_to(entry.mv);
                         if (from % 8 >= 4) != (to % 8 >= 4) {
-                            break 'walk; // king mirror changed — full recompute
+                            break 'walk;
                         }
                     }
                 }
                 ancestor = Some(i);
                 break;
             }
-            // Check if we can continue walking back through this ply
-            let entry = &self.stack[i + 1];
-            if entry.threat_move != NO_MOVE && entry.threat_deltas.is_empty() {
-                break; // no deltas for this real move — can't go further back
+            let entry = &lt.entries[i + 1];
+            if entry.mv != NO_MOVE && entry.deltas.is_empty() {
+                break;
             }
         }
 
@@ -6139,43 +6173,28 @@ impl NNUEAccumulator {
         }
 
         let ancestor_idx = ancestor.unwrap();
-
-        // Replay forward from ancestor to self.top
         let wk_sq = (board.pieces[KING as usize] & board.colors[WHITE as usize]).trailing_zeros();
         let bk_sq = (board.pieces[KING as usize] & board.colors[BLACK as usize]).trailing_zeros();
         let w_mirrored = (wk_sq % 8) >= 4;
         let b_mirrored = (bk_sq % 8) >= 4;
 
-        for ply in (ancestor_idx + 1)..=self.top {
-            let src = ply - 1; // source is always the previous ply (which we just computed)
-
-            if self.stack[ply].threat_deltas.is_empty() {
-                // Null move or no deltas: copy from previous
-                self.threat.copy_perspective(src, ply, WHITE as usize);
-                self.threat.copy_perspective(src, ply, BLACK as usize);
+        for ply in (ancestor_idx + 1)..=top {
+            let src = ply - 1;
+            if lt.entries[ply].deltas.is_empty() {
+                lt.data.copy_perspective(src, ply, WHITE as usize);
+                lt.data.copy_perspective(src, ply, BLACK as usize);
             } else {
-                // Apply deltas from this ply
-                // Note: we use the current board's king positions for mirroring.
-                // This is approximate for intermediate plies — if the king moved
-                // during the replay chain, the mirroring might be wrong.
-                // For now this is acceptable; king moves are rare in the chain.
-                // Swap deltas out to avoid borrow conflict (no allocation)
-                let deltas = std::mem::take(&mut self.stack[ply].threat_deltas);
-                let (prev_w, curr_w) = self.threat.parent_and_current(src, ply, WHITE as usize);
+                let deltas = std::mem::take(&mut lt.entries[ply].deltas);
+                let (prev_w, curr_w) = lt.data.parent_and_current(src, ply, WHITE as usize);
                 unsafe {
                     crate::threats::apply_threat_deltas(
                         curr_w, prev_w,
                         &deltas, &net.threat_weights, h, net.num_threat_features,
                         WHITE, w_mirrored,
-                        // This accumulator's own threat stack is used only by
-                        // the eval-bench and mirror-consistency paths, which do
-                        // not carry pawn-pair deltas. The assert above keeps
-                        // that from becoming silently wrong if a v11 net is
-                        // ever routed here.
                         &[], 0,
                     );
                 }
-                let (prev_b, curr_b) = self.threat.parent_and_current(src, ply, BLACK as usize);
+                let (prev_b, curr_b) = lt.data.parent_and_current(src, ply, BLACK as usize);
                 unsafe {
                     crate::threats::apply_threat_deltas(
                         curr_b, prev_b,
@@ -6184,19 +6203,17 @@ impl NNUEAccumulator {
                         &[], 0,
                     );
                 }
-                // Swap back
-                self.stack[ply].threat_deltas = deltas;
+                lt.entries[ply].deltas = deltas;
             }
-
-            self.stack[ply].threat_accurate = [true; 2];
+            lt.entries[ply].accurate = [true; 2];
         }
-
     }
 
     /// DEBUG: verify threat accumulator matches full recompute for any position.
     #[cfg(debug_assertions)]
     pub fn verify_threats(&self, net: &NNUENet, board: &crate::board::Board) {
-        if !net.has_threats || !self.stack[self.top].threat_accurate[0] || !self.stack[self.top].threat_accurate[1] { return; }
+        let Some(lt) = &self.legacy_threat else { return; };
+        if !net.has_threats || !lt.entries[self.top].accurate[0] || !lt.entries[self.top].accurate[1] { return; }
         let h = self.hidden_size;
         let occ = board.colors[0] | board.colors[1];
         let wk_sq = (board.pieces[KING as usize] & board.colors[WHITE as usize]).trailing_zeros();
@@ -6215,13 +6232,12 @@ impl NNUEAccumulator {
             |idx| { if idx < net.num_threat_features { let w = idx * h; for j in 0..h { check_b[j] += net.threat_weights[w + j] as i16; } } },
         );
 
-        let curr_tw = self.threat.view(self.top, WHITE as usize);
-        let curr_tb = self.threat.view(self.top, BLACK as usize);
+        let curr_tw = lt.data.view(self.top, WHITE as usize);
+        let curr_tb = lt.data.view(self.top, BLACK as usize);
         let w_diff: i32 = (0..h).map(|j| (curr_tw[j] as i32 - check_w[j] as i32).abs()).sum();
         let b_diff: i32 = (0..h).map(|j| (curr_tb[j] as i32 - check_b[j] as i32).abs()).sum();
         if w_diff > 0 || b_diff > 0 {
             eprintln!("  h={} got_w0={} exp_w0={}", h, curr_tw[0], check_w[0]);
-            // Was this from incremental or full recompute?
             let last_mv = if !board.undo_stack.is_empty() {
                 let u = &board.undo_stack[board.undo_stack.len() - 1];
                 if u.mv == NO_MOVE { "null".to_string() }
@@ -6236,10 +6252,10 @@ impl NNUEAccumulator {
         let h = self.hidden_size;
         let occ = board.colors[0] | board.colors[1];
         let top = self.top;
+        let lt = self.ensure_legacy_threat();
 
-        // White perspective
         {
-            let dst = self.threat.view_mut(top, WHITE as usize);
+            let dst = lt.data.view_mut(top, WHITE as usize);
             dst.fill(0);
             let wk_sq = (board.pieces[KING as usize] & board.colors[WHITE as usize]).trailing_zeros();
             let w_mirrored = (wk_sq % 8) >= 4;
@@ -6257,9 +6273,8 @@ impl NNUEAccumulator {
             );
         }
 
-        // Black perspective
         {
-            let dst = self.threat.view_mut(top, BLACK as usize);
+            let dst = lt.data.view_mut(top, BLACK as usize);
             dst.fill(0);
             let bk_sq = (board.pieces[KING as usize] & board.colors[BLACK as usize]).trailing_zeros();
             let b_mirrored = (bk_sq % 8) >= 4;
@@ -6277,7 +6292,7 @@ impl NNUEAccumulator {
             );
         }
 
-        self.stack[top].threat_accurate = [true; 2];
+        lt.entries[top].accurate = [true; 2];
     }
 
     /// Push: store dirty info, don't compute yet.
@@ -6287,14 +6302,12 @@ impl NNUEAccumulator {
             self.top < ACC_STACK_PLIES,
             "ply stack overflow: top={} >= {}", self.top, ACC_STACK_PLIES
         );
-        // AccEntry stack is pre-allocated to ACC_STACK_PLIES in new(); the
-        // psq/threat AccDataStacks are also fixed-size so no heap growth on
-        // push. The pre-allocation removes the realloc-on-push pattern that
-        // existed before the AccDataStack restructure.
         self.stack[self.top].psq_accurate = [false; 2];
-        self.stack[self.top].threat_accurate = [false; 2];
-        self.stack[self.top].threat_deltas.clear();
         self.stack[self.top].dirty = dirty;
+        if let Some(lt) = &mut self.legacy_threat {
+            lt.entries[self.top].accurate = [false; 2];
+            lt.entries[self.top].deltas.clear();
+        }
     }
 
     pub fn pop(&mut self) {
@@ -7125,7 +7138,9 @@ impl NNUEAccumulator {
     pub fn reset(&mut self) {
         self.top = 0;
         self.stack[0].psq_accurate = [false; 2];
-        self.stack[0].threat_accurate = [false; 2];
+        if let Some(lt) = &mut self.legacy_threat {
+            lt.entries[0].accurate = [false; 2];
+        }
         for entry in self.finny.iter_mut() {
             entry.valid = false;
         }

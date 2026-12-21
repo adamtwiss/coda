@@ -259,15 +259,13 @@ impl DeltaVec {
     pub fn overflowed(&self) -> bool { self.overflowed }
 }
 
-/// Single threat accumulator entry (one ply).
-#[repr(C, align(64))]
-pub struct ThreatEntry {
-    /// Per-perspective accumulator values: [WHITE][..h], [BLACK][..h]
-    pub values: [[i16; MAX_FT_SIZE]; 2], // sized for v9 (768) + FT=1024 probes
-    /// Per-perspective accuracy flags
-    pub accurate: [bool; 2],
-    /// Threat deltas for the move that produced this ply
-    pub delta: DeltaVec,
+/// Hot per-ply threat bookkeeping (~10 bytes, ~6 plies per cache line).
+/// Kept separate from the ~520 B `DeltaVec` and lazily-allocated 4 KB
+/// standalone accumulator values so `push`, `absorb_deltas`, `replay_blocked`,
+/// and `materialize_deltas` scans stay inside L1 instead of striding across
+/// 4.6 KB entries under production fused threats.
+#[derive(Clone, Copy)]
+pub struct ThreatMeta {
     /// The move that produced this ply (for king mirror check)
     pub mv: Move,
     /// Piece type on the move's destination after it was made — the mover, or
@@ -283,42 +281,59 @@ pub struct ThreatEntry {
     /// search's undo stack is indexed, and makes null moves fall out for free
     /// (they carry `mv == NO_MOVE` and are simply skipped).
     pub captured: u8,
-    /// Whether `delta` holds this ply's deltas yet. Distinct from "empty":
-    /// under lazy generation an entry starts with no deltas and acquires them
-    /// on first replay. Caching them here is what makes lazy generation a win —
-    /// regenerating per replay rather than per move would save ~11% of the
-    /// generation work instead of ~55%.
+    /// Whether `deltas[ply]` holds this ply's deltas yet.
     pub deltas_valid: bool,
+    /// Cached `deltas[ply].overflowed()` so `replay_blocked` and `can_update`
+    /// never need to touch the parallel `deltas` array.
+    pub delta_overflowed: bool,
+    /// Per-perspective accuracy flags (standalone non-fused `ThreatStack` path)
+    pub accurate: [bool; 2],
     /// Diagnostic (profile-threats only): whether this generation instance's
-    /// deltas were ever replayed. Sized into struct padding; unused in prod.
+    /// deltas were ever replayed.
     pub consumed: bool,
 }
 
-impl Default for ThreatEntry {
+impl Default for ThreatMeta {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ThreatEntry {
+impl ThreatMeta {
     pub const fn new() -> Self {
         Self {
-            values: [[0i16; MAX_FT_SIZE]; 2],
-            accurate: [false; 2],
-            delta: DeltaVec::new(),
             mv: NO_MOVE,
             moved_pt: NO_PIECE_TYPE,
             moved_color: WHITE,
             captured: NO_PIECE_TYPE,
             deltas_valid: false,
+            delta_overflowed: false,
+            accurate: [false; 2],
             consumed: false,
         }
     }
 }
 
+/// Aligned standalone threat accumulator buffer for one ply (used only by the
+/// non-fused `ThreatStack` path; lazily allocated on first use).
+#[repr(C, align(64))]
+struct ThreatValues([[i16; MAX_FT_SIZE]; 2]);
+
+impl ThreatValues {
+    const fn new() -> Self {
+        Self([[0i16; MAX_FT_SIZE]; 2])
+    }
+}
+
 /// The threat accumulator stack.
 pub struct ThreatStack {
-    stack: Vec<ThreatEntry>,
+    /// Hot per-ply metadata (~10 B/ply), walked by push/absorb/replay_blocked.
+    meta: Vec<ThreatMeta>,
+    /// Per-ply threat deltas, parallel to `meta`.
+    deltas: Vec<DeltaVec>,
+    /// Standalone per-perspective accumulator values (4 KB/ply), lazily
+    /// allocated only when non-fused paths call `refresh`/`update`/`values`.
+    values: Vec<ThreatValues>,
     index: usize,
     hidden_size: usize,
     /// Reusable buffer for lazily regenerated deltas — avoids an allocation
@@ -331,12 +346,7 @@ pub struct ThreatStack {
     /// pawn-pair block lives at offset `num_threat_features` in the same
     /// weight array, so `num_features` doubles as its base.
     pub pp_features: usize,
-    /// Per-ply pawn-pair deltas, parallel to `stack`.
-    ///
-    /// Deliberately NOT a field of `ThreatEntry`. That struct is ~4.6 KB of
-    /// hot accumulator values walked on every replay, and adding 264 bytes to
-    /// it cost ~2.5% NPS on its own -- pure cache footprint, since the buffer
-    /// is only READ on the rare ply where pawn structure changed.
+    /// Per-ply pawn-pair deltas, parallel to `meta`.
     pp_delta: Vec<PPDeltaVec>,
     /// Reusable scratch for lazily regenerated pawn-pair deltas.
     pp_scratch: Vec<crate::pawn_pair::PawnPairDelta>,
@@ -344,24 +354,39 @@ pub struct ThreatStack {
 
 impl ThreatStack {
     pub fn new(hidden_size: usize) -> Self {
-        let mut stack = Vec::with_capacity(MAX_PLY);
+        let mut meta = Vec::with_capacity(MAX_PLY);
+        let mut deltas = Vec::with_capacity(MAX_PLY);
         for _ in 0..MAX_PLY {
-            stack.push(ThreatEntry::new());
+            meta.push(ThreatMeta::new());
+            deltas.push(DeltaVec::new());
         }
-        Self { stack, index: 0, hidden_size, active: false, pp_features: 0,
-               pp_delta: vec![PPDeltaVec::new(); MAX_PLY],
-               scratch: Vec::with_capacity(MAX_THREAT_DELTAS),
-               pp_scratch: Vec::with_capacity(crate::pawn_pair::MAX_PAWN_PAIR_DELTAS) }
+        Self {
+            meta,
+            deltas,
+            values: Vec::new(),
+            index: 0,
+            hidden_size,
+            active: false,
+            pp_features: 0,
+            pp_delta: vec![PPDeltaVec::new(); MAX_PLY],
+            scratch: Vec::with_capacity(MAX_THREAT_DELTAS),
+            pp_scratch: Vec::with_capacity(crate::pawn_pair::MAX_PAWN_PAIR_DELTAS),
+        }
+    }
+
+    #[inline]
+    fn ensure_values(&mut self) {
+        let need = self.meta.len().max(self.index + 1);
+        if self.values.len() < need {
+            self.values.reserve(need - self.values.len());
+            while self.values.len() < need {
+                self.values.push(ThreatValues::new());
+            }
+        }
     }
 
     #[inline]
     pub fn index(&self) -> usize { self.index }
-
-    #[inline]
-    pub fn current(&self) -> &ThreatEntry { &self.stack[self.index] }
-
-    #[inline]
-    pub fn current_mut(&mut self) -> &mut ThreatEntry { &mut self.stack[self.index] }
 
     /// Copy `Board::threat_deltas` into the current entry after a successful
     /// `make_move`, and record the move metadata needed by mirror checks.
@@ -378,24 +403,28 @@ impl ThreatStack {
         #[cfg(feature = "profile-threats")]
         crate::threats::apply_stats::record_generated(board.threat_deltas.len());
         let eager = board.generate_threat_deltas;
-        let entry = self.current_mut();
+        let idx = self.index;
+        let meta = &mut self.meta[idx];
 
         // Move metadata is recorded either way: under lazy generation it is
         // what lets `materialize_deltas` walk the piece state back to this ply.
         if let Some(undo) = board.undo_stack.last() {
-            entry.mv = undo.mv;
-            entry.captured = undo.captured;
+            meta.mv = undo.mv;
+            meta.captured = undo.captured;
             if undo.mv != NO_MOVE {
-                entry.moved_pt = board.mailbox[move_to(undo.mv) as usize];
-                entry.moved_color = flip_color(board.side_to_move);
+                meta.moved_pt = board.mailbox[move_to(undo.mv) as usize];
+                meta.moved_color = flip_color(board.side_to_move);
             }
         }
 
         if eager {
-            entry.delta.copy_from_slice(&board.threat_deltas);
-            entry.deltas_valid = true;
+            let delta = &mut self.deltas[idx];
+            delta.copy_from_slice(&board.threat_deltas);
+            meta.deltas_valid = true;
+            meta.delta_overflowed = delta.overflowed();
         } else {
-            entry.deltas_valid = false;
+            meta.deltas_valid = false;
+            meta.delta_overflowed = false;
         }
     }
 
@@ -442,7 +471,7 @@ impl ThreatStack {
         // the walk has to go.
         let mut lowest = usize::MAX;
         for p in from_ply..=to_ply {
-            let e = &self.stack[p];
+            let e = &self.meta[p];
             if e.mv != NO_MOVE && !e.deltas_valid {
                 lowest = p;
                 break;
@@ -464,7 +493,7 @@ impl ThreatStack {
         // straight after them stalls on store forwarding. Copying first lets
         // those stores drain behind the generator calls of the first step.
         let top_plain_quiet = {
-            let e = &self.stack[to_ply];
+            let e = &self.meta[to_ply];
             let f = move_flags(e.mv);
             lowest == to_ply && e.mv != NO_MOVE && !e.deltas_valid
                 && f != FLAG_CASTLE && f != FLAG_EN_PASSANT && !is_promotion(e.mv)
@@ -482,7 +511,7 @@ impl ThreatStack {
 
         for p in (lowest..=to_ply).rev() {
             let (mv, captured, color, pt_post, valid) = {
-                let e = &self.stack[p];
+                let e = &self.meta[p];
                 (e.mv, e.captured, e.moved_color, e.moved_pt, e.deltas_valid)
             };
             if mv == NO_MOVE {
@@ -546,10 +575,13 @@ impl ThreatStack {
                 }
             }
 
-            let e = &mut self.stack[p];
-            e.delta.copy_from_slice(&scratch);
-            e.deltas_valid = true;
-            if e.delta.overflowed() {
+            let delta = &mut self.deltas[p];
+            delta.copy_from_slice(&scratch);
+            let overflowed = delta.overflowed();
+            let meta = &mut self.meta[p];
+            meta.deltas_valid = true;
+            meta.delta_overflowed = overflowed;
+            if overflowed {
                 ok = false;
             }
         }
@@ -558,12 +590,16 @@ impl ThreatStack {
         ok
     }
 
-    /// Push: increment index, reset flags, clear deltas.
+    /// Push: increment index, reset metadata flags.
     /// Called BEFORE make_move (standard accumulator-stack push).
     pub fn push(&mut self, mv: Move, moved_pt: u8) {
         self.index += 1;
-        if self.index >= self.stack.len() {
-            self.stack.push(ThreatEntry::new());
+        if self.index >= self.meta.len() {
+            self.meta.push(ThreatMeta::new());
+            self.deltas.push(DeltaVec::new());
+            if !self.values.is_empty() {
+                self.values.push(ThreatValues::new());
+            }
         }
         // The pawn-pair side array is only touched when the net has the
         // block: with pp_features == 0 nothing reads it (every consumer is
@@ -577,14 +613,14 @@ impl ThreatStack {
             }
             self.pp_delta[self.index].clear();
         }
-        let entry = &mut self.stack[self.index];
-        entry.accurate = [false; 2];
-        entry.delta.clear();
-        entry.deltas_valid = false;
-        entry.mv = mv;
-        entry.moved_pt = moved_pt;
+        let meta = &mut self.meta[self.index];
+        meta.accurate = [false; 2];
+        meta.deltas_valid = false;
+        meta.delta_overflowed = false;
+        meta.mv = mv;
+        meta.moved_pt = moved_pt;
         #[cfg(feature = "profile-threats")]
-        { entry.consumed = false; }
+        { meta.consumed = false; }
     }
 
     /// Pop: decrement index. Saturates at 0 — if push/pop balance is
@@ -600,7 +636,7 @@ impl ThreatStack {
     /// Reset: for new positions (between bench positions, new game).
     pub fn reset(&mut self) {
         self.index = 0;
-        self.stack[0].accurate = [false; 2];
+        self.meta[0].accurate = [false; 2];
     }
 
     /// Mark both perspectives stale so the next `ensure_computed` does a full
@@ -608,18 +644,19 @@ impl ThreatStack {
     /// cost, and by the UCI `eval` command, which evaluates an arbitrary
     /// position that the stack was never walked to.
     pub fn invalidate(&mut self) {
-        self.stack[self.index].accurate = [false; 2];
+        self.meta[self.index].accurate = [false; 2];
     }
 
     /// Full refresh for one perspective: zero + enumerate all threats.
     /// Collects feature indices first, then applies with SIMD.
     pub fn refresh(&mut self, net_weights: &[i8], num_features: usize,
                    board: &crate::board::Board, pov: Color) {
+        self.ensure_values();
         let h = self.hidden_size;
         let pp_features = self.pp_features;
-        let entry = &mut self.stack[self.index];
+        let idx = self.index;
         let p = pov as usize;
-        entry.values[p][..h].fill(0);
+        self.values[idx].0[p][..h].fill(0);
 
         // Collect feature indices, then apply with SIMD. MaybeUninit skips the
         // 8 KB zero-init per refresh — `indices[..n_indices]` is fully written
@@ -634,10 +671,10 @@ impl ThreatStack {
         // Apply all weight rows with SIMD
         let indices = scratch_slice!(indices_ptr, n_indices);
         crate::threats::add_weight_rows(
-            &mut entry.values[p][..h], net_weights, h, indices,
+            &mut self.values[idx].0[p][..h], net_weights, h, indices,
         );
 
-        entry.accurate[p] = !overflowed;
+        self.meta[idx].accurate[p] = !overflowed;
     }
 
     /// Public form of the lazy delta materialisation for the fused PSQ+threat
@@ -657,15 +694,15 @@ impl ThreatStack {
     /// re-checked by `prepare_replay`, exactly as in `can_update`.
     #[inline]
     pub fn replay_blocked(&self, ply: usize, pov: Color) -> bool {
-        let entry = &self.stack[ply];
-        if entry.mv == NO_MOVE {
+        let meta = &self.meta[ply];
+        if meta.mv == NO_MOVE {
             return false;
         }
-        if entry.deltas_valid && entry.delta.overflowed() {
+        if meta.deltas_valid && meta.delta_overflowed {
             return true;
         }
-        entry.moved_pt == KING && entry.moved_color == pov
-            && (move_from(entry.mv) % 8 >= 4) != (move_to(entry.mv) % 8 >= 4)
+        meta.moved_pt == KING && meta.moved_color == pov
+            && (move_from(meta.mv) % 8 >= 4) != (move_to(meta.mv) % 8 >= 4)
     }
 
     /// The threat and pawn-pair deltas of the move that produced `ply` (both
@@ -675,14 +712,14 @@ impl ThreatStack {
     pub fn ply_deltas(&self, ply: usize)
         -> (&[RawThreatDelta], &[crate::pawn_pair::PawnPairDelta])
     {
-        let entry = &self.stack[ply];
-        if entry.mv == NO_MOVE {
+        let meta = &self.meta[ply];
+        if meta.mv == NO_MOVE {
             return (&[], &[]);
         }
-        debug_assert!(entry.deltas_valid);
+        debug_assert!(meta.deltas_valid);
         let pp: &[crate::pawn_pair::PawnPairDelta] =
             if self.pp_features > 0 { self.pp_delta[ply].as_slice() } else { &[] };
-        (entry.delta.as_slice(), pp)
+        (self.deltas[ply].as_slice(), pp)
     }
 
     /// Check if we can incrementally update this perspective by walking back.
@@ -692,28 +729,18 @@ impl ThreatStack {
     #[inline]
     pub fn can_update(&self, pov: Color) -> Option<usize> {
         for i in (0..self.index).rev() {
-            // Validate the move that produced entry[i+1] BEFORE accepting
-            // entry[i] as an ancestor. If the move at i+1 is a king crossing
-            // (changes mirror for this perspective) or has overflowed deltas,
-            // we cannot replay from any ancestor at or below i — the stored
-            // deltas would apply with the wrong mirror or be incomplete.
-            //
-            // Do NOT return Some(i) on `accurate[i]` before doing this check:
-            // that lets a king-file crossing at the current ply slip through
-            // whenever the prior ply was accurate — the common case.
-            let entry = &self.stack[i + 1];
-            if entry.mv != NO_MOVE {
-                // Under lazy generation overflow is unknown until the deltas
-                // are built, so an absent entry is treated as fine here and
-                // re-checked by `materialize_deltas`.
-                if entry.deltas_valid && entry.delta.overflowed() {
+            // Validate the move that produced meta[i+1] BEFORE accepting
+            // meta[i] as an ancestor.
+            let meta = &self.meta[i + 1];
+            if meta.mv != NO_MOVE {
+                if meta.deltas_valid && meta.delta_overflowed {
                     #[cfg(feature = "profile-threats")]
                     crate::threats::apply_stats::record_refresh_cause(2);
                     return None;
                 }
-                if entry.moved_pt == KING && entry.moved_color == pov {
-                    let from = move_from(entry.mv);
-                    let to = move_to(entry.mv);
+                if meta.moved_pt == KING && meta.moved_color == pov {
+                    let from = move_from(meta.mv);
+                    let to = move_to(meta.mv);
                     if (from % 8 >= 4) != (to % 8 >= 4) {
                         // This perspective's king crossed e-file — mirroring changed.
                         #[cfg(feature = "profile-threats")]
@@ -723,7 +750,7 @@ impl ThreatStack {
                 }
             }
 
-            if self.stack[i].accurate[pov as usize] {
+            if self.meta[i].accurate[pov as usize] {
                 return Some(i);
             }
         }
@@ -736,6 +763,7 @@ impl ThreatStack {
     /// Uses SIMD apply_threat_deltas for the inner loop (AVX2 register tiling).
     pub fn update(&mut self, ancestor: usize, net_weights: &[i8], num_features: usize,
                   board: &crate::board::Board, pov: Color) {
+        self.ensure_values();
         let h = self.hidden_size;
         let p = pov as usize;
         let pp_on = self.pp_features > 0;
@@ -745,17 +773,12 @@ impl ThreatStack {
         #[cfg(feature = "profile-threats")]
         crate::threats::apply_stats::record_replay_gap(self.index - ancestor);
 
-        // Cross-ply cancellation measurement (double_inc_update upside #1): for
-        // gap>=2 replays, gather all valid delta indices across the span and
-        // count net-zero add/sub pairs over the COMBINED multiset. Compared to
-        // the per-ply 3.8%, the excess is the cross-ply cancellation double_inc
-        // would capture. Profile-only.
         #[cfg(feature = "profile-threats")]
         if self.index - ancestor >= 2 {
             let mut adds: Vec<usize> = Vec::new();
             let mut subs: Vec<usize> = Vec::new();
             for ply in (ancestor + 1)..=self.index {
-                for d in &self.stack[ply].delta.data[..self.stack[ply].delta.len] {
+                for d in &self.deltas[ply].data[..self.deltas[ply].len] {
                     let idx = crate::threats::threat_index(
                         d.attacker_cp() as usize, d.from_sq() as u32,
                         d.victim_cp() as usize, d.to_sq() as u32, mirrored, pov);
@@ -767,37 +790,29 @@ impl ThreatStack {
         }
 
         for ply in (ancestor + 1)..=self.index {
-            let entry_mv = self.stack[ply].mv;
+            let entry_mv = self.meta[ply].mv;
 
             #[cfg(feature = "profile-threats")]
-            if entry_mv != NO_MOVE && !self.stack[ply].consumed {
-                self.stack[ply].consumed = true;
+            if entry_mv != NO_MOVE && !self.meta[ply].consumed {
+                self.meta[ply].consumed = true;
                 crate::threats::apply_stats::record_first_consume();
             }
 
-            // pp_delta is consulted only when the net has a pawn-pair block;
-            // otherwise the array is never written (see push) and must not be
-            // read either.
-            let nothing_to_do = (entry_mv == NO_MOVE || self.stack[ply].delta.is_empty())
+            let nothing_to_do = (entry_mv == NO_MOVE || self.deltas[ply].is_empty())
                 && (!pp_on || self.pp_delta[ply].is_empty());
             if nothing_to_do {
-                // Null move, or a move that touched neither threats nor pawn
-                // structure: copy from previous.
-                let (prev, curr) = self.stack.split_at_mut(ply);
-                curr[0].values[p][..h].copy_from_slice(&prev[ply - 1].values[p][..h]);
+                let (prev, curr) = self.values.split_at_mut(ply);
+                curr[0].0[p][..h].copy_from_slice(&prev[ply - 1].0[p][..h]);
             } else {
-                // One SIMD pass covers both feature spaces: pawn-pair indices
-                // are folded into the same add/sub lists inside the kernel.
-                let Self { stack, pp_delta, .. } = self;
-                let (prev, curr) = stack.split_at_mut(ply);
-                let entry = &mut curr[0];
+                let Self { values, deltas, pp_delta, .. } = self;
+                let (prev, curr) = values.split_at_mut(ply);
                 let pp_slice: &[crate::pawn_pair::PawnPairDelta] =
                     if pp_on { pp_delta[ply].as_slice() } else { &[] };
                 unsafe {
                     crate::threats::apply_threat_deltas(
-                        &mut entry.values[p][..h],
-                        &prev[ply - 1].values[p][..h],
-                        entry.delta.as_slice(),
+                        &mut curr[0].0[p][..h],
+                        &prev[ply - 1].0[p][..h],
+                        deltas[ply].as_slice(),
                         net_weights, h, num_features,
                         pov, mirrored,
                         pp_slice, num_features,
@@ -805,17 +820,14 @@ impl ThreatStack {
                 }
             }
 
-            self.stack[ply].accurate[p] = true;
+            self.meta[ply].accurate[p] = true;
         }
     }
 
     /// Incremental update for both perspectives when they share an ancestor.
-    ///
-    /// The replay validity checks are still performed by `can_update` before
-    /// this is called. This path only removes the duplicate raw-delta walk; the
-    /// SIMD accumulator apply remains per perspective.
     pub fn update_dual(&mut self, ancestor: usize, net_weights: &[i8], num_features: usize,
                        board: &crate::board::Board) {
+        self.ensure_values();
         let h = self.hidden_size;
         let pp_on = self.pp_features > 0;
         let white_king_sq = (board.pieces[KING as usize] & board.colors[WHITE as usize]).trailing_zeros();
@@ -830,40 +842,38 @@ impl ThreatStack {
         }
 
         for ply in (ancestor + 1)..=self.index {
-            let entry_mv = self.stack[ply].mv;
+            let entry_mv = self.meta[ply].mv;
 
             #[cfg(feature = "profile-threats")]
-            if entry_mv != NO_MOVE && !self.stack[ply].consumed {
-                self.stack[ply].consumed = true;
+            if entry_mv != NO_MOVE && !self.meta[ply].consumed {
+                self.meta[ply].consumed = true;
                 crate::threats::apply_stats::record_first_consume();
             }
 
-            let Self { stack, pp_delta, .. } = self;
-            let (prev, curr) = stack.split_at_mut(ply);
-            let prev_entry = &prev[ply - 1];
-            let entry = &mut curr[0];
-            // Same gate as `update`: the side array is untouched without a
-            // pawn-pair block.
+            let Self { values, deltas, pp_delta, .. } = self;
+            let (prev, curr) = values.split_at_mut(ply);
+            let prev_vals = &prev[ply - 1].0;
+            let curr_vals = &mut curr[0].0;
             let pp_slice: &[crate::pawn_pair::PawnPairDelta] =
                 if pp_on { pp_delta[ply].as_slice() } else { &[] };
 
-            if (entry_mv == NO_MOVE || entry.delta.is_empty()) && pp_slice.is_empty() {
-                entry.values[WHITE as usize][..h]
-                    .copy_from_slice(&prev_entry.values[WHITE as usize][..h]);
-                entry.values[BLACK as usize][..h]
-                    .copy_from_slice(&prev_entry.values[BLACK as usize][..h]);
+            if (entry_mv == NO_MOVE || deltas[ply].is_empty()) && pp_slice.is_empty() {
+                curr_vals[WHITE as usize][..h]
+                    .copy_from_slice(&prev_vals[WHITE as usize][..h]);
+                curr_vals[BLACK as usize][..h]
+                    .copy_from_slice(&prev_vals[BLACK as usize][..h]);
             } else {
-                let local_deltas = entry.delta.as_slice();
+                let local_deltas = deltas[ply].as_slice();
                 let (dst_w, dst_b) = {
-                    let (w, b) = entry.values.split_at_mut(1);
+                    let (w, b) = curr_vals.split_at_mut(1);
                     (&mut w[0][..h], &mut b[0][..h])
                 };
                 unsafe {
                     crate::threats::apply_threat_deltas_dual(
                         dst_w,
-                        &prev_entry.values[WHITE as usize][..h],
+                        &prev_vals[WHITE as usize][..h],
                         dst_b,
-                        &prev_entry.values[BLACK as usize][..h],
+                        &prev_vals[BLACK as usize][..h],
                         local_deltas,
                         net_weights, h, num_features,
                         mirrored_w, mirrored_b,
@@ -872,14 +882,14 @@ impl ThreatStack {
                 }
             }
 
-            entry.accurate = [true, true];
+            self.meta[ply].accurate = [true, true];
         }
     }
 
     /// Get the accumulator values for a perspective.
     #[inline]
     pub fn values(&self, pov: Color) -> &[i16] {
-        &self.stack[self.index].values[pov as usize][..self.hidden_size]
+        &self.values[self.index].0[pov as usize][..self.hidden_size]
     }
 
     /// Ensure both perspectives are computed for the current position.
@@ -894,24 +904,13 @@ impl ThreatStack {
                           num_pp: usize, board: &crate::board::Board) {
         if !self.active { return; }
         if num_pp != self.pp_features {
-            // Net changed (or first eval on a fresh stack). push() only clears
-            // pp_delta while pp_features > 0, so anything an earlier
-            // pawn-pair net left behind is wiped here, once, before the
-            // replay paths start reading the array again.
             for d in self.pp_delta.iter_mut() { d.clear(); }
             self.pp_features = num_pp;
         }
 
-        // Experiment (CODA_THREAT_REFRESH_ALWAYS): bypass the walkback/replay
-        // machinery and re-enumerate from the board every time. Paired with
-        // skipping delta generation in make_move (search.rs reads the same
-        // predicate), this measures whether the replay path earns its keep —
-        // avg active features/position (~6.8) is close to avg delta rows per
-        // replayed edge (~7.4), so refresh may cost about the same as a
-        // single-edge replay while deleting all generation work.
         if refresh_mode() {
             for pov in [WHITE, BLACK] {
-                if !self.stack[self.index].accurate[pov as usize] {
+                if !self.meta[self.index].accurate[pov as usize] {
                     self.refresh(net_weights, num_features, board, pov);
                 }
             }
@@ -919,14 +918,10 @@ impl ThreatStack {
         }
 
         let idx = self.index;
-        if !self.stack[idx].accurate[WHITE as usize] && !self.stack[idx].accurate[BLACK as usize] {
+        if !self.meta[idx].accurate[WHITE as usize] && !self.meta[idx].accurate[BLACK as usize] {
             let white_ancestor = self.can_update(WHITE);
             let black_ancestor = self.can_update(BLACK);
             if let (Some(w), Some(b)) = (white_ancestor, black_ancestor) {
-                // On overflow fall through to the per-perspective loop rather
-                // than replaying. `materialize_deltas` leaves the offending
-                // entry marked valid-and-overflowed, so the `can_update` below
-                // now returns None for it and both perspectives refresh.
                 if w == b && self.materialize_deltas(board, w + 1) {
                     self.update_dual(w, net_weights, num_features, board);
                     return;
@@ -935,7 +930,7 @@ impl ThreatStack {
         }
 
         for pov in [WHITE, BLACK] {
-            if self.stack[idx].accurate[pov as usize] {
+            if self.meta[idx].accurate[pov as usize] {
                 continue;
             }
 
@@ -1107,7 +1102,7 @@ mod incremental_tests {
                         name, ply, uci,
                         if pov == WHITE { "W" } else { "B" },
                         j, av, bv,
-                        incr.current().delta.len(),
+                        incr.deltas[incr.index].len(),
                     );
                 }
             }
@@ -1572,7 +1567,7 @@ mod incremental_tests {
             // Record the replay gap this ensure_computed will take (per pov,
             // record the max) BEFORE it runs, for coverage reporting.
             for pov in [WHITE, BLACK] {
-                if !incr.current().accurate[pov as usize] {
+                if !incr.meta[incr.index].accurate[pov as usize] {
                     if let Some(anc) = incr.can_update(pov) {
                         let g = (incr.index() - anc).min(31);
                         gap_hist[g] += 1;
