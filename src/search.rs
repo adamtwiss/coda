@@ -8082,10 +8082,15 @@ let singular_beta = tt_score_local - depth;
         && !(best_score >= beta && best_score <= static_eval); // direction-consistent
     let corrhist_upper_ok = best_score <= alpha_orig  // fail-low: upper bound
         && best_score < static_eval;                   // corrected eval was over-optimistic
+    // On fail-low (<= alpha_orig), Coda's fail-soft search keeps a best_move
+    // (the least-bad move). Allowing corrhist_upper_ok even when that move is
+    // noisy fixes upward corrhist bias, while gating the relaxed noisy-best
+    // fail-low update on depth >= 2 avoids the depth-1 atomic write traffic
+    // that cost #5495 ~0.8% NPS.
     if !in_check
-        && !best_move_noisy
         && info.ply_state[ply_u].excluded_move == NO_MOVE
-        && (corrhist_lower_ok || corrhist_upper_ok)
+        && ((corrhist_lower_ok && !best_move_noisy)
+            || (corrhist_upper_ok && (!best_move_noisy || depth >= 2)))
         // is_decisive covers the mate OR TB range
         && !is_decisive(best_score)
         && scaled_eval > -(MATE_IN_MAX_PLY)
