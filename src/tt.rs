@@ -468,19 +468,21 @@ impl TT {
         // walk + select). Same result as the former first-match early exit
         // without its per-slot mispredicts (LBR: ~1.4% of all mispredicts).
         // The only branch left is hit vs miss, which the caller tests anyway.
-        let mut datas = [0u64; BUCKET_SIZE];
-        let mut hit = BUCKET_SIZE;
+        let mut hit_data = 0u64;
+        let mut found = false;
         for i in (0..BUCKET_SIZE).rev() {
             let stored_key = bucket.keys[i].load(Ordering::Acquire);
             let data = bucket.data[i].load(Ordering::Acquire);
-            datas[i] = data;
             let ok = (stored_key ^ (data as u32) == key_upper) & (unpack_flag(data) != TT_FLAG_NONE);
-            hit = if ok { i } else { hit };
+            if ok {
+                hit_data = data;
+                found = true;
+            }
         }
-        if hit == BUCKET_SIZE {
+        if !found {
             return TTEntry::miss();
         }
-        let data = datas[hit];
+        let data = hit_data;
         TTEntry {
             best_move: unpack_move(data),
             flag: unpack_flag(data),

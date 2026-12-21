@@ -119,22 +119,23 @@ pub fn see_ge(board: &Board, mv: Move, threshold: i32) -> bool {
         if stm_attackers == 0 {
             break;
         }
-        let (pinned_stm, pinners_them) =
-            *pin_cache[stm as usize].get_or_insert_with(|| pin_info(stm));
-        // Exclude pinned pieces from recapturing (they cannot legally move off
-        // the pin ray) — but ONLY while the pinner is still on the board. Once
-        // the pinner has been captured (including as the very first capture,
-        // which is why `to` was cleared from `occ`), the pin is gone and the
-        // piece is free to recapture.
-        if pinners_them & occ != 0 {
-            stm_attackers &= !pinned_stm;
-            if stm_attackers == 0 {
-                break;
+        // Pick the least valuable attacker first; only consult pin_info when
+        // that attacker actually sits on a queen ray from its king (~30% of
+        // squares). Off-ray pieces can never be pinned, so removing pinned_stm
+        // cannot change the LVA.
+        let (mut att_pt, mut att_sq) = find_lva(board, stm_attackers, stm);
+        let ksq = board.king_sq(stm) as u32;
+        if ((1u64 << att_sq) & (bishop_attacks_empty(ksq) | rook_attacks_empty(ksq))) != 0 {
+            let (pinned_stm, pinners_them) =
+                *pin_cache[stm as usize].get_or_insert_with(|| pin_info(stm));
+            if pinners_them & occ != 0 && (pinned_stm & (1u64 << att_sq)) != 0 {
+                stm_attackers &= !pinned_stm;
+                if stm_attackers == 0 {
+                    break;
+                }
+                (att_pt, att_sq) = find_lva(board, stm_attackers, stm);
             }
         }
-
-        // Find least valuable attacker
-        let (att_pt, att_sq) = find_lva(board, stm_attackers, stm);
 
         // The king may only recapture onto a square the opponent no longer
         // attacks. Test against ALL remaining opponent attackers, pinned ones
