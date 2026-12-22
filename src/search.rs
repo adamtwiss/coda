@@ -698,6 +698,12 @@ tunables!(
     // Caps the per-update weight. The ceiling suits depth-proportional weights;
     // a much lower cap only makes sense in a sign-only (error-clamped) regime.
     (CORR_UPDATE_WEIGHT_MAX, 15, 4, 48, 2.2, true),
+    // Divisor of the quadratic depth weight of correction-history updates,
+    // clamp((depth + 1)^2 / DIV, 1, CORR_UPDATE_WEIGHT_MAX). Default 4 =
+    // round(sqrt(CORR_UPDATE_WEIGHT_MAX)): the quadratic weight equals the
+    // old linear depth + 1 at depth 3, is lower below it (shallow updates are
+    // the noisiest) and higher above it, and reaches the cap near depth 7.
+    (CORR_UPDATE_QUAD_DIV, 4, 2, 16, 1.5, false),
     // Fixed-point /10.
     (CORR_BONUS_CAP_DIV_10X, 48, 10, 160, 15.0, false),
     (CORR_HIST_GRAIN_T, 12, 1, 32, 1.55, false),
@@ -2936,7 +2942,11 @@ fn update_correction_history(info: &mut SearchInfo, board: &Board, search_score:
     // clamps the input error — every surveyed engine scales the full error by
     // depth and clamps only at the output.
     let err = search_score - corrected_baseline;
-    let weight = (depth + 1).min(tp(&CORR_UPDATE_WEIGHT_MAX));
+    // Quadratic in depth: a shallow search's verdict is a noisy estimate of
+    // the eval's error, a deep one a reliable estimate, and the gap between
+    // them grows faster than linearly (see CORR_UPDATE_QUAD_DIV).
+    let weight = ((depth + 1) * (depth + 1) / tp(&CORR_UPDATE_QUAD_DIV).max(1))
+        .clamp(1, tp(&CORR_UPDATE_WEIGHT_MAX));
     let scaled_err = err * weight * 10 / tp(&CORR_ERR_DIV_10X).max(10);
     // Pass raw stored value; consumer treats it as fixed-point (×10).
     let cap_div = CORR_BONUS_CAP_DIV_10X.load(Ordering::Relaxed);
