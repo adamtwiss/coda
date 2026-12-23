@@ -247,6 +247,7 @@ enum Stage {
     Done = 3,
     EvasionTTMove = 4,
     GenerateEvasions = 5,
+    RootOrdered = 6,
 
     // Picking stages — contiguous range [PICK_BASE..PICK_BASE+4)
     GoodCaptures = 16,
@@ -483,8 +484,62 @@ impl MovePicker {
                     }
                     self.stage = Stage::Done;
                 }
+
+                Stage::RootOrdered => {
+                    if self.index < self.moves.len {
+                        let mv = self.moves.get(self.index);
+                        self.index += 1;
+                        return mv;
+                    }
+                    self.stage = Stage::Done;
+                }
             }
         }
+    }
+
+    /// Re-order root moves (after the pinned first move) descending by
+    /// cumulative node count spent on each move in prior iterations.
+    /// Stable sort preserves MovePicker ordering for ties / 0-node moves.
+    /// Runs at ply 0 only (zero cost at interior nodes and zero extra locals
+    /// in negamax).
+    #[inline(never)]
+    pub fn prepare_root_order(
+        &mut self,
+        board: &Board,
+        root_move_nodes: &[u64],
+        root_idx: fn(Move) -> usize,
+    ) {
+        let mut buf = [NO_MOVE; crate::movegen::MAX_MOVES];
+        let mut len = 0usize;
+        loop {
+            let mv = self.next(board);
+            if mv == NO_MOVE {
+                break;
+            }
+            if len < buf.len() {
+                buf[len] = mv;
+                len += 1;
+            }
+        }
+        let start = if len > 0 && self.tt_move != NO_MOVE && buf[0] == self.tt_move {
+            1
+        } else {
+            0
+        };
+        if len > start + 1 {
+            let has_counts = buf[start..len].iter().any(|&m| root_move_nodes[root_idx(m)] > 0);
+            if has_counts {
+                buf[start..len].sort_by(|&a, &b| {
+                    root_move_nodes[root_idx(b)].cmp(&root_move_nodes[root_idx(a)])
+                });
+            }
+        }
+        self.moves.clear();
+        for &mv in &buf[..len] {
+            self.moves.push(mv);
+        }
+        self.index = 0;
+        self.stage = Stage::RootOrdered;
     }
 
     /// Generate all captures, partition into good (SEE >= 0) and bad (SEE < 0).
