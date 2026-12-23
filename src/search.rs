@@ -7641,27 +7641,41 @@ let singular_beta = tt_score_local - depth;
                     };
                     if nudge_bonus != 0 {
                         let gp_mv = go_piece(moved_piece);
-                        // base = current cont_hist + main_hist / 2 (concept from Stormphrax).
+                        // base = cont_hist + main_hist / 2 (concept from Stormphrax); see shared gravity below.
                         let main_score_v = info.history.main_score(from, to, enemy_attacks);
                         let ch_offsets = [1usize, 2, 4, 6];
-                        for &off in &ch_offsets {
+                        // Shared gravity: every plane is pulled back by the MEAN of this
+                        // move's cont-hist entries across the plies present (plus main/2),
+                        // not by its own entry alone. Identical to per-entry gravity when the
+                        // planes agree; when they disagree, a plane that is already high while
+                        // the others are not keeps learning instead of saturating on its own.
+                        let mut cells: [(usize, usize, i32); 4] = [(0, 0, 0); 4];
+                        let mut n_cells = 0usize;
+                        for &off in ch_offsets.iter() {
                             if ply_u >= off {
                                 let prior_piece = info.ply_state[ply_u - off].moved_piece as usize;
                                 let prior_to = info.ply_state[ply_u - off].moved_to as usize;
                                 if prior_piece < crate::movepicker::CONT_PLANES && prior_to < 64 {
-                                    // Uniform bonus across offsets {1,2,4,6},
-                                    // as Berserk/Alexandria/Stormphrax do —
-                                    // NOT a [bonus, b/2, b/2, b/2] taper.
-                                    let ch_b = nudge_bonus;
                                     let cur_cont = info.cont.t[prior_piece][prior_to][gp_mv][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32;
-                                    let base = cur_cont + main_score_v / 2;
-                                    History::update_cont_history_with_base(
-                                        &info.cont.t[prior_piece][prior_to][gp_mv][to as usize],
-                                        cur_cont,
-                                        base,
-                                        ch_b,
-                                    );
+                                    cells[n_cells] = (prior_piece, prior_to, cur_cont);
+                                    n_cells += 1;
                                 }
+                            }
+                        }
+                        if n_cells > 0 {
+                            // Uniform bonus across offsets {1,2,4,6},
+                            // as Berserk/Alexandria/Stormphrax do —
+                            // NOT a [bonus, b/2, b/2, b/2] taper.
+                            let ch_b = nudge_bonus;
+                            let mean = cells[..n_cells].iter().map(|c| c.2).sum::<i32>() / n_cells as i32;
+                            let base = mean + main_score_v / 2;
+                            for &(prior_piece, prior_to, cur_cont) in &cells[..n_cells] {
+                                History::update_cont_history_with_base(
+                                    &info.cont.t[prior_piece][prior_to][gp_mv][to as usize],
+                                    cur_cont,
+                                    base,
+                                    ch_b,
+                                );
                             }
                         }
                     }
@@ -7802,25 +7816,39 @@ let singular_beta = tt_score_local - depth;
                         // Ply-1 at full bonus, plies 2/4/6 at half bonus (Obsidian pattern)
                         if moved_piece != NO_PIECE {
                             let gp_mv = go_piece(moved_piece);
-                            // base = current cont_hist + main_hist / 2 (concept from Stormphrax).
+                            // base = cont_hist + main_hist / 2 (concept from Stormphrax); see shared gravity below.
                             let main_score_v = info.history.main_score(from, to, enemy_attacks);
                             let ch_offsets = [1usize, 2, 4, 6];
+                            // Shared gravity: every plane is pulled back by the MEAN of this
+                            // move's cont-hist entries across the plies present (plus main/2),
+                            // not by its own entry alone. Identical to per-entry gravity when the
+                            // planes agree; when they disagree, a plane that is already high while
+                            // the others are not keeps learning instead of saturating on its own.
+                            let mut cells: [(usize, usize, i32); 4] = [(0, 0, 0); 4];
+                            let mut n_cells = 0usize;
                             for &off in ch_offsets.iter() {
                                 if ply_u >= off {
                                     let prior_piece = info.ply_state[ply_u - off].moved_piece as usize;
                                     let prior_to = info.ply_state[ply_u - off].moved_to as usize;
                                     if prior_piece < crate::movepicker::CONT_PLANES && prior_to < 64 {
-                                        // B1: uniform bonus (see LMR nudge site above).
-                                        let ch_bonus = bonus;
                                         let cur_cont = info.cont.t[prior_piece][prior_to][gp_mv][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32;
-                                        let base = cur_cont + main_score_v / 2;
-                                        History::update_cont_history_with_base(
-                                            &info.cont.t[prior_piece][prior_to][gp_mv][to as usize],
-                                            cur_cont,
-                                            base,
-                                            ch_bonus,
-                                        );
+                                        cells[n_cells] = (prior_piece, prior_to, cur_cont);
+                                        n_cells += 1;
                                     }
+                                }
+                            }
+                            if n_cells > 0 {
+                                // B1: uniform bonus (see LMR nudge site above).
+                                let ch_bonus = bonus;
+                                let mean = cells[..n_cells].iter().map(|c| c.2).sum::<i32>() / n_cells as i32;
+                                let base = mean + main_score_v / 2;
+                                for &(prior_piece, prior_to, cur_cont) in &cells[..n_cells] {
+                                    History::update_cont_history_with_base(
+                                        &info.cont.t[prior_piece][prior_to][gp_mv][to as usize],
+                                        cur_cont,
+                                        base,
+                                        ch_bonus,
+                                    );
                                 }
                             }
                         }
@@ -7852,22 +7880,36 @@ let singular_beta = tt_score_local - depth;
                                     let gp_q = go_piece(q_piece);
                                     let q_main_score = info.history.main_score(qf, qt, enemy_attacks);
                                     let ch_offsets = [1usize, 2, 4, 6];
+                                    // Shared gravity: every plane is pulled back by the MEAN of this
+                                    // move's cont-hist entries across the plies present (plus main/2),
+                                    // not by its own entry alone. Identical to per-entry gravity when the
+                                    // planes agree; when they disagree, a plane that is already high while
+                                    // the others are not keeps learning instead of saturating on its own.
+                                    let mut cells: [(usize, usize, i32); 4] = [(0, 0, 0); 4];
+                                    let mut n_cells = 0usize;
                                     for &off in ch_offsets.iter() {
                                         if ply_u >= off {
                                             let prior_piece = info.ply_state[ply_u - off].moved_piece as usize;
                                             let prior_to = info.ply_state[ply_u - off].moved_to as usize;
                                             if prior_piece < crate::movepicker::CONT_PLANES && prior_to < 64 {
-                                                // B1: uniform penalty (see bonus site above).
-                                                let ch_pen = -malus;
                                                 let cur_cont = info.cont.t[prior_piece][prior_to][gp_q][qt as usize].load(std::sync::atomic::Ordering::Relaxed) as i32;
-                                                let base = cur_cont + q_main_score / 2;
-                                                History::update_cont_history_with_base(
-                                                    &info.cont.t[prior_piece][prior_to][gp_q][qt as usize],
-                                                    cur_cont,
-                                                    base,
-                                                    ch_pen,
-                                                );
+                                                cells[n_cells] = (prior_piece, prior_to, cur_cont);
+                                                n_cells += 1;
                                             }
+                                        }
+                                    }
+                                    if n_cells > 0 {
+                                        // B1: uniform penalty (see bonus site above).
+                                        let ch_pen = -malus;
+                                        let mean = cells[..n_cells].iter().map(|c| c.2).sum::<i32>() / n_cells as i32;
+                                        let base = mean + q_main_score / 2;
+                                        for &(prior_piece, prior_to, cur_cont) in &cells[..n_cells] {
+                                            History::update_cont_history_with_base(
+                                                &info.cont.t[prior_piece][prior_to][gp_q][qt as usize],
+                                                cur_cont,
+                                                base,
+                                                ch_pen,
+                                            );
                                         }
                                     }
                                 }
