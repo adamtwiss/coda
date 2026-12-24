@@ -576,6 +576,11 @@ enum Commands {
         /// learned read of the unclamped L1 pre-activations. Sets arch_flags2 bit 4.
         #[arg(long)]
         l1_raw: bool,
+        /// Net was trained with a second PSQ block for queenless positions
+        /// (trainer --queen-split-inputs). Sets arch_flags2 bit 5; the size
+        /// check rejects a mismatch.
+        #[arg(long)]
+        queen_split_inputs: bool,
         /// Source output bucket count (default 8, set to 2 for 2-bucket nets)
         #[arg(long, default_value_t = 8)]
         output_buckets: usize,
@@ -898,7 +903,7 @@ fn main() {
                         let us = board.side_to_move;
                         let moved_pt = board.piece_type_at(move_from(mv));
                         let captured_pt = board.captured_piece_type(mv);
-                        let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt, &board.castle_rooks, &net);
+                        let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt, board.pieces[types::QUEEN as usize], &board.castle_rooks, &net);
                         acc.push(dirty);
                         if tstack.active { tstack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
                         if !board.make_move(mv) {
@@ -1450,7 +1455,7 @@ fn main() {
             run_binpack_material(&input, max);
         }
 
-        Some(Commands::ConvertBullet { input, output, screlu, pairwise, hidden, hidden2, int8l1, bucketed_hidden, ft_size, int16_hidden, dual, consensus_buckets, kb_layout, kb_count, threats, output_buckets, hl_crelu, pawn_pairs, l1_raw }) => {
+        Some(Commands::ConvertBullet { input, output, screlu, pairwise, hidden, hidden2, int8l1, bucketed_hidden, ft_size, int16_hidden, dual, consensus_buckets, kb_layout, kb_count, threats, output_buckets, hl_crelu, pawn_pairs, l1_raw, queen_split_inputs }) => {
             // Resolve king bucket layout and count. Explicit --kb-layout wins;
             // --consensus-buckets is the legacy path for 16-bucket consensus.
             let layout = if !kb_layout.is_empty() {
@@ -1466,7 +1471,7 @@ fn main() {
             let count = if kb_count > 0 { kb_count } else { layout.default_count() };
 
             let result = if hidden > 0 {
-                bullet_convert::convert_v7(&input, &output, screlu, pairwise, hidden, hidden2, int8l1, bucketed_hidden, ft_size, int16_hidden, dual, layout, count, threats, hl_crelu, pawn_pairs, l1_raw)
+                bullet_convert::convert_v7(&input, &output, screlu, pairwise, hidden, hidden2, int8l1, bucketed_hidden, ft_size, int16_hidden, dual, layout, count, threats, hl_crelu, pawn_pairs, l1_raw, queen_split_inputs)
             } else {
                 bullet_convert::convert_v5(&input, &output, screlu, pairwise, output_buckets, layout, count)
             };
@@ -1995,7 +2000,8 @@ fn run_dump_net_stats(net_path: &str, per_bucket: bool, per_kb: bool, histogram:
         net.use_screlu, net.use_pairwise, net.dual_l1);
 
     let h = net.hidden_size;
-    let kb = net.num_king_buckets;
+    // PSQ blocks: one per king bucket, then the queenless set if split.
+    let kb = net.num_king_buckets * if net.queenless_block != 0 { 2 } else { 1 };
     let psq_per_bucket = 768 * h;
 
     // l0w PSQ — overall

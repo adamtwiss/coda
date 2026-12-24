@@ -238,6 +238,7 @@ pub fn convert_v7(
     hl_crelu: bool,
     pawn_pairs: bool,
     l1_raw: bool,
+    queen_split_inputs: bool,
 ) -> Result<(), String> {
     // Pawn-pair features extend the THREAT feature space (see nnue.rs), so they
     // occupy l0 columns immediately after the threat block and cannot exist
@@ -247,7 +248,12 @@ pub fn convert_v7(
         return Err("--pawn-pairs requires --threats: pawn-pair features extend the \
                     threat feature space and cannot stand alone".to_string());
     }
-    let psq_input_size = kb_count * PSQ_INPUTS_PER_BUCKET;
+    // The split is recorded in arch_flags2, which only v11 headers carry.
+    if queen_split_inputs && !(pawn_pairs || l1_raw) {
+        return Err("--queen-split-inputs needs a v11 net (--pawn-pairs or --l1-raw)".to_string());
+    }
+    let psq_blocks = if queen_split_inputs { 2 } else { 1 };
+    let psq_input_size = psq_blocks * kb_count * PSQ_INPUTS_PER_BUCKET;
     let data = std::fs::read(input_path).map_err(|e| format!("read {}: {}", input_path, e))?;
     let data_len = strip_footer(&data);
 
@@ -582,11 +588,13 @@ pub fn convert_v7(
     //   bit 0: has_pawn_pair, followed by a u32 feature count
     //   bits 1-3: reserved (must be 0)
     //   bit 4: raw L1 readout, [l1_size] f32 after the output bias
-    //   bits 5-7: reserved (must be 0)
+    //   bit 5: second PSQ block for queenless positions
+    //   bits 6-7: reserved (must be 0)
     if version >= 11 {
         let mut arch_flags2 = 0u8;
         if num_pawn_pairs > 0 { arch_flags2 |= 1; }
         if l1_raw { arch_flags2 |= 16; }
+        if queen_split_inputs { arch_flags2 |= 32; }
         buf.push(arch_flags2);
         if num_pawn_pairs > 0 {
             write_u32_le(&mut buf, num_pawn_pairs as u32);

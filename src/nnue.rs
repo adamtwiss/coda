@@ -3344,6 +3344,9 @@ pub struct NNUENet {
     /// Number of king buckets in this net (16 for uniform/consensus).
     /// PSQ weight block is sized `num_king_buckets * 768 * hidden_size`.
     pub num_king_buckets: usize,
+    /// First row of the PSQ block used by queenless positions, 0 if the net
+    /// has only one block. A split net has `2 * num_king_buckets * 768` rows.
+    pub queenless_block: usize,
     /// King bucket layout identifier — drives which lookup tables are used.
     pub kb_layout: KbLayout,
     /// Per-net king-bucket lookup table: square (0-63) → bucket (0..num_king_buckets).
@@ -3380,9 +3383,20 @@ impl NNUENet {
     /// Use this everywhere that computes a feature index to avoid the
     /// race-prone global tables. See also `halfka_index_with` for the
     /// equivalent free function.
+    ///
+    /// `block` is the first row of the PSQ block in use, see `psq_block`.
     #[inline]
-    pub fn halfka_index(&self, perspective: u8, king_sq: u8, pc_color: u8, pc_type: u8, pc_sq: u8) -> usize {
-        halfka_index_with(&self.king_bucket, &self.king_mirror, perspective, king_sq, pc_color, pc_type, pc_sq)
+    pub fn halfka_index(&self, block: usize, perspective: u8, king_sq: u8, pc_color: u8, pc_type: u8, pc_sq: u8) -> usize {
+        block + halfka_index_with(&self.king_bucket, &self.king_mirror, perspective, king_sq, pc_color, pc_type, pc_sq)
+    }
+
+    /// First row of the king-bucketed PSQ block for a board with these
+    /// `queens` (both colours). Nets without the queen split have one block.
+    /// Split nets have two, the second used once no queen is left, so a move
+    /// that changes `queens == 0` changes every PSQ row of both perspectives.
+    #[inline]
+    pub fn psq_block(&self, queens: Bitboard) -> usize {
+        if queens == 0 { self.queenless_block } else { 0 }
     }
 
     /// Output bucket for this net (uniform `(piece_count-2)/4`). Hot path — inline.
@@ -3456,6 +3470,7 @@ impl NNUENet {
         let mut bucketed_hidden = false; // bit 3: output buckets baked into L1/L2 dims
         let mut dual_l1 = false; // bit 4: dual L1 activation (CReLU+SCReLU, v8)
         let mut has_l1_raw = false; // arch_flags2 bit 4 (v11)
+        let mut queen_split = false; // arch_flags2 bit 5 (v11)
         // bit 5 is context-dependent:
         //   - extended_kb=0: consensus_buckets (legacy 16-bucket encoding)
         //   - extended_kb=1: hl_crelu (hidden-layer CReLU, vs default SCReLU)
@@ -3599,11 +3614,14 @@ impl NNUENet {
                 //             research nets that never shipped; leaving them
                 //             reserved keeps those nets refused, not misread)
                 //   bit 4: raw L1 readout (see `has_l1_raw`)
-                //   bits 5-7: reserved, must be zero
+                //   bit 5: second PSQ block for queenless positions (see
+                //          `queenless_block`)
+                //   bits 6-7: reserved, must be zero
                 if version >= 11 {
                     let arch_flags2 = read_u8(reader)?;
                     has_l1_raw = arch_flags2 & 16 != 0;
-                    if arch_flags2 & !(1 | 16) != 0 {
+                    queen_split = arch_flags2 & 32 != 0;
+                    if arch_flags2 & !(1 | 16 | 32) != 0 {
                         return Err(format!(
                             "unknown arch_flags2 bits set (0x{:02x}); this net uses an \
                              architecture feature this build does not implement",
@@ -3680,11 +3698,13 @@ impl NNUENet {
             ));
         }
 
-        // Read input weights (PSQ block sized by kb_count × 768).
+        // Read input weights (PSQ blocks of kb_count × 768 rows).
         // Hugepage-backed (2 MiB pages): weight rows are indexed effectively
         // at random per node; on 4 KiB pages the two big matrices cost real
         // dTLB/STLB pressure on small-cache hosts.
-        let psq_input_size = num_king_buckets * PSQ_INPUTS_PER_BUCKET;
+        let psq_block_rows = num_king_buckets * PSQ_INPUTS_PER_BUCKET;
+        let queenless_block = if queen_split { psq_block_rows } else { 0 };
+        let psq_input_size = psq_block_rows + queenless_block;
         let mut input_weights: AlignedVec<i16> = AlignedVec::hugepage_zeros(psq_input_size * hidden_size);
         read_i16_slice(reader, &mut input_weights)?;
         input_weights.advise_collapse();
@@ -4045,6 +4065,7 @@ impl NNUENet {
             num_threat_features,
             has_threats,
             num_king_buckets,
+            queenless_block,
             kb_layout,
             king_bucket: king_bucket_tbl,
             king_mirror: king_mirror_tbl,
@@ -5886,7 +5907,10 @@ struct FinnyEntry {
 // buckets (e.g. Reckless 10) use the low indices only; remaining slots sit
 // unused but cost nothing significant (~1KB per slot × 12 unused ≈ 12KB).
 const FINNY_STRIDE_PER_PERSPECTIVE: usize = NNUE_MAX_KING_BUCKETS * 2; // [bucket][mirror]
-const FINNY_SIZE: usize = 2 * FINNY_STRIDE_PER_PERSPECTIVE; // [perspective][bucket][mirror]
+const FINNY_STRIDE_PER_BLOCK: usize = 2 * FINNY_STRIDE_PER_PERSPECTIVE; // [perspective][bucket][mirror]
+// The second half serves the queenless PSQ block of queen-split nets and is
+// never touched by other nets.
+const FINNY_SIZE: usize = 2 * FINNY_STRIDE_PER_BLOCK; // [block][perspective][bucket][mirror]
 
 /// Accumulator stack with lazy materialization and Finny table.
 pub struct NNUEAccumulator {
@@ -5899,8 +5923,9 @@ pub struct NNUEAccumulator {
     legacy_threat: Option<Box<LegacyThreatState>>,
     top: usize,
     hidden_size: usize,
-    /// Finny table: flat [perspective * FINNY_STRIDE_PER_PERSPECTIVE + bucket * 2 + mirror]
-    finny: Vec<FinnyEntry>, // length = FINNY_SIZE (64)
+    /// Finny table: flat [second block * FINNY_STRIDE_PER_BLOCK
+    /// + perspective * FINNY_STRIDE_PER_PERSPECTIVE + bucket * 2 + mirror]
+    finny: Vec<FinnyEntry>, // length = FINNY_SIZE (128)
     // --- eval-path instrumentation counters (reset by `reset_stats`) ---
     // `materialize` increments one of these every call, based on which
     // branch it takes. Read via the `stats_*` accessors for the bench
@@ -6088,6 +6113,7 @@ impl NNUEAccumulator {
     /// Force a full recompute of both perspectives (for debugging).
     pub fn force_recompute(&mut self, net: &NNUENet, board: &Board) {
         let h = self.hidden_size;
+        let block = net.psq_block(board.pieces[QUEEN as usize]);
         // White perspective
         {
             let dst = self.psq.view_mut(self.top, WHITE as usize);
@@ -6097,7 +6123,7 @@ impl NNUEAccumulator {
                     let mut bb = board.pieces[pt as usize] & board.colors[color as usize];
                     while bb != 0 {
                         let sq = pop_lsb(&mut bb) as u8;
-                        let idx = net.halfka_index(WHITE, board.king_sq(WHITE), color, pt, sq);
+                        let idx = net.halfka_index(block, WHITE, board.king_sq(WHITE), color, pt, sq);
                         let row = net.input_weight_row(idx);
                         for j in 0..h { dst[j] += row[j]; }
                     }
@@ -6113,7 +6139,7 @@ impl NNUEAccumulator {
                     let mut bb = board.pieces[pt as usize] & board.colors[color as usize];
                     while bb != 0 {
                         let sq = pop_lsb(&mut bb) as u8;
-                        let idx = net.halfka_index(BLACK, board.king_sq(BLACK), color, pt, sq);
+                        let idx = net.halfka_index(block, BLACK, board.king_sq(BLACK), color, pt, sq);
                         let row = net.input_weight_row(idx);
                         for j in 0..h { dst[j] += row[j]; }
                     }
@@ -6358,6 +6384,7 @@ impl NNUEAccumulator {
 
         let w_king_sq = board.king_sq(WHITE);
         let b_king_sq = board.king_sq(BLACK);
+        let block = net.psq_block(board.pieces[QUEEN as usize]);
 
         let (changes, n) = dirty.changes();
         let mut w_adds: [&[i16]; 8] = [&[]; 8];
@@ -6371,9 +6398,9 @@ impl NNUEAccumulator {
 
         for i in 0..n {
             let (add, color, pt, sq) = changes[i];
-            let w_idx = net.halfka_index(WHITE, w_king_sq, color, pt, sq);
+            let w_idx = net.halfka_index(block, WHITE, w_king_sq, color, pt, sq);
             let w_row = net.input_weight_row(w_idx);
-            let b_idx = net.halfka_index(BLACK, b_king_sq, color, pt, sq);
+            let b_idx = net.halfka_index(block, BLACK, b_king_sq, color, pt, sq);
             let b_row = net.input_weight_row(b_idx);
             if add {
                 w_adds[nwa] = w_row; nwa += 1;
@@ -6456,6 +6483,7 @@ impl NNUEAccumulator {
         let parent_ply = top - 1;
 
         let king_sq = board.king_sq(perspective);
+        let block = net.psq_block(board.pieces[QUEEN as usize]);
 
         let (changes, n) = dirty.changes();
 
@@ -6468,7 +6496,7 @@ impl NNUEAccumulator {
 
         for i in 0..n {
             let (add, color, pt, sq) = changes[i];
-            let idx = net.halfka_index(perspective, king_sq, color, pt, sq);
+            let idx = net.halfka_index(block, perspective, king_sq, color, pt, sq);
             let row = net.input_weight_row(idx);
             if add {
                 adds[na] = row; na += 1;
@@ -6608,9 +6636,10 @@ impl NNUEAccumulator {
             if let Some(t) = ts.as_deref_mut() {
                 if let Some(a) = self.fused_ancestor(t, perspective) {
                     if t.prepare_replay(board, a + 1) {
+                        let block = net.psq_block(board.pieces[QUEEN as usize]);
                         for ply in (a + 1)..=top {
                             self.apply_fused_perspective_from_parent(
-                                net, t, ply, perspective, board.king_sq(perspective));
+                                net, t, ply, block, perspective, board.king_sq(perspective));
                         }
                         incremented = true;
                         continue;
@@ -6711,7 +6740,10 @@ impl NNUEAccumulator {
         }
         let Some(old_ks) = old_ks else { return false; };
         let new_ks = board.king_sq(perspective);
-        let old_slot = Self::finny_slot(net, perspective, old_ks);
+        // A ply that changes the PSQ block refreshes both perspectives (kind
+        // 4), so the parent is in the same block as the board here.
+        let block = net.psq_block(board.pieces[QUEEN as usize]);
+        let old_slot = Self::finny_slot(net, block, perspective, old_ks);
         if !self.finny[old_slot].valid {
             return false;
         }
@@ -6724,7 +6756,7 @@ impl NNUEAccumulator {
             return false;
         }
         for ply in (anc + 1)..top {
-            self.apply_fused_perspective_from_parent(net, ts, ply, perspective, old_ks);
+            self.apply_fused_perspective_from_parent(net, ts, ply, block, perspective, old_ks);
         }
         let old_slot = self.finny_sync(net, board, perspective, old_ks);
         let new_slot = self.finny_sync(net, board, perspective, new_ks);
@@ -6735,7 +6767,7 @@ impl NNUEAccumulator {
         let mut subs: [&[i16]; 9] = [&[]; 9];
         adds[0] = &self.finny[new_slot].acc[..h];
         subs[0] = &self.finny[old_slot].acc[..h];
-        let (nra, nrs) = Self::psq_rows(net, &(changes, n), perspective, old_ks,
+        let (nra, nrs) = Self::psq_rows(net, &(changes, n), block, perspective, old_ks,
                                         &mut adds[1..], &mut subs[1..]);
 
         let (deltas, pp) = ts.ply_deltas(top);
@@ -6785,21 +6817,21 @@ impl NNUEAccumulator {
     /// 64-byte loads right behind the 8-byte element stores, which cannot be
     /// store-forwarded: each such load waited for the stores to retire.
     #[inline(always)]
-    fn psq_rows<'a>(net: &'a NNUENet, changes: &DirtyChanges, perspective: u8, king_sq: u8,
+    fn psq_rows<'a>(net: &'a NNUENet, changes: &DirtyChanges, block: usize, perspective: u8, king_sq: u8,
                     adds: &mut [&'a [i16]], subs: &mut [&'a [i16]]) -> (usize, usize)
     {
         let (mut na, mut ns) = (0usize, 0usize);
         for &(add, color, pt, sq) in &changes.0[..changes.1] {
-            let row = net.input_weight_row(net.halfka_index(perspective, king_sq, color, pt, sq));
+            let row = net.input_weight_row(net.halfka_index(block, perspective, king_sq, color, pt, sq));
             if add { adds[na] = row; na += 1; } else { subs[ns] = row; ns += 1; }
         }
         (na, ns)
     }
 
     /// Fused incremental update of both perspectives of `ply` from `ply - 1`.
-    /// King squares and mirroring come from the live board, which is valid
-    /// for every ply of a replay chain: `fused_ancestor` stops at any ply that
-    /// changes either.
+    /// King squares, mirroring and the PSQ block come from the live board,
+    /// which is valid for every ply of a replay chain: `fused_ancestor` stops
+    /// at any ply that changes one of them.
     fn apply_fused_both_from_parent(&mut self, net: &NNUENet, board: &Board,
                                     ts: &crate::threat_accum::ThreatStack, ply: usize) {
         use crate::threats::MAX_THREAT_DELTAS;
@@ -6809,10 +6841,11 @@ impl NNUEAccumulator {
         let changes = self.stack[ply].dirty.changes();
         let w_king = board.king_sq(WHITE);
         let b_king = board.king_sq(BLACK);
+        let block = net.psq_block(board.pieces[QUEEN as usize]);
         let (mut wa, mut ws): ([&[i16]; 8], [&[i16]; 8]) = ([&[]; 8], [&[]; 8]);
         let (mut ba, mut bs): ([&[i16]; 8], [&[i16]; 8]) = ([&[]; 8], [&[]; 8]);
-        let (nwa, nws) = Self::psq_rows(net, &changes, WHITE, w_king, &mut wa, &mut ws);
-        let (nba, nbs) = Self::psq_rows(net, &changes, BLACK, b_king, &mut ba, &mut bs);
+        let (nwa, nws) = Self::psq_rows(net, &changes, block, WHITE, w_king, &mut wa, &mut ws);
+        let (nba, nbs) = Self::psq_rows(net, &changes, block, BLACK, b_king, &mut ba, &mut bs);
 
         let (deltas, pp) = ts.ply_deltas(ply);
         let mut s0 = std::mem::MaybeUninit::<[usize; MAX_THREAT_DELTAS + MAX_PAWN_PAIR_DELTAS]>::uninit();
@@ -6847,17 +6880,17 @@ impl NNUEAccumulator {
     /// Single-perspective twin of `apply_fused_both_from_parent`. `king` is
     /// a square in the bucket and mirror half this perspective's king had on
     /// that ply (the live king square, except when `block_swap` replays the
-    /// plies before a king move).
+    /// plies before a king move). `block` is the live board's PSQ block.
     fn apply_fused_perspective_from_parent(&mut self, net: &NNUENet,
                                            ts: &crate::threat_accum::ThreatStack,
-                                           ply: usize, perspective: u8, king: u8) {
+                                           ply: usize, block: usize, perspective: u8, king: u8) {
         use crate::threats::MAX_THREAT_DELTAS;
         use crate::pawn_pair::MAX_PAWN_PAIR_DELTAS;
         debug_assert!(ply > 0);
         let h = self.hidden_size;
         let changes = self.stack[ply].dirty.changes();
         let (mut pa, mut ps): ([&[i16]; 8], [&[i16]; 8]) = ([&[]; 8], [&[]; 8]);
-        let (npa, nps) = Self::psq_rows(net, &changes, perspective, king, &mut pa, &mut ps);
+        let (npa, nps) = Self::psq_rows(net, &changes, block, perspective, king, &mut pa, &mut ps);
 
         let (deltas, pp) = ts.ply_deltas(ply);
         let mut s0 = std::mem::MaybeUninit::<[usize; MAX_THREAT_DELTAS + MAX_PAWN_PAIR_DELTAS]>::uninit();
@@ -7029,14 +7062,15 @@ impl NNUEAccumulator {
     }
 
     /// Finny slot of `perspective` for a king on `king_sq` (its bucket and
-    /// mirror half).
+    /// mirror half) in PSQ block `block`.
     #[inline]
-    fn finny_slot(net: &NNUENet, perspective: u8, king_sq: u8) -> usize {
+    fn finny_slot(net: &NNUENet, block: usize, perspective: u8, king_sq: u8) -> usize {
         let mut ks = king_sq as usize;
         if perspective == BLACK { ks ^= 56; }
         let bucket = net.king_bucket(ks);
         let mirror_idx = if net.king_mirror(ks) { 1 } else { 0 };
-        perspective as usize * FINNY_STRIDE_PER_PERSPECTIVE + bucket * 2 + mirror_idx
+        (block != 0) as usize * FINNY_STRIDE_PER_BLOCK
+            + perspective as usize * FINNY_STRIDE_PER_PERSPECTIVE + bucket * 2 + mirror_idx
     }
 
     /// Bring the Finny entry for (`perspective`, bucket/mirror of `king_sq`)
@@ -7047,7 +7081,8 @@ impl NNUEAccumulator {
     /// the pieces it was last synced to.
     fn finny_sync(&mut self, net: &NNUENet, board: &Board, perspective: u8, king_sq: u8) -> usize {
         let h = self.hidden_size;
-        let slot = Self::finny_slot(net, perspective, king_sq);
+        let block = net.psq_block(board.pieces[QUEEN as usize]);
+        let slot = Self::finny_slot(net, block, perspective, king_sq);
         let entry = &mut self.finny[slot];
 
         if !entry.valid {
@@ -7064,7 +7099,7 @@ impl NNUEAccumulator {
                     let mut bb = board.pieces[pt as usize] & board.colors[color as usize];
                     while bb != 0 {
                         let sq = pop_lsb(&mut bb) as u8;
-                        let idx = net.halfka_index(perspective, king_sq, color, pt, sq);
+                        let idx = net.halfka_index(block, perspective, king_sq, color, pt, sq);
                         if n_pieces < 32 {
                             unsafe { piece_indices_ptr.add(n_pieces).write(idx); }
                             n_pieces += 1;
@@ -7102,7 +7137,7 @@ impl NNUEAccumulator {
                 let mut removed = prev & !curr;
                 while removed != 0 {
                     let sq = pop_lsb(&mut removed) as u8;
-                    let idx = net.halfka_index(perspective, king_sq, color, pt, sq);
+                    let idx = net.halfka_index(block, perspective, king_sq, color, pt, sq);
                     if n_subs < 32 {
                         unsafe { sub_rows_ptr.add(n_subs).write(idx); }
                         n_subs += 1;
@@ -7112,7 +7147,7 @@ impl NNUEAccumulator {
                 let mut added = curr & !prev;
                 while added != 0 {
                     let sq = pop_lsb(&mut added) as u8;
-                    let idx = net.halfka_index(perspective, king_sq, color, pt, sq);
+                    let idx = net.halfka_index(block, perspective, king_sq, color, pt, sq);
                     if n_adds < 32 {
                         unsafe { add_rows_ptr.add(n_adds).write(idx); }
                         n_adds += 1;
@@ -9630,6 +9665,60 @@ mod tests {
         }
     }
 
+    /// Turn a one-block net into a queen-split one: append a queenless PSQ
+    /// block whose rows are all different from the first block's.
+    fn add_queenless_block(net: &mut NNUENet) {
+        assert_eq!(net.queenless_block, 0);
+        let len = net.input_weights.len();
+        let h = net.hidden_size;
+        let mut both: AlignedVec<i16> = AlignedVec::zeros(2 * len);
+        both[..len].copy_from_slice(&net.input_weights);
+        for i in 0..len {
+            both[len + i] = net.input_weights[(i + 5 * h) % len] ^ 3;
+        }
+        net.input_weights = both;
+        net.queenless_block = net.num_king_buckets * PSQ_INPUTS_PER_BUCKET;
+    }
+
+    /// The accumulator of a queen-split net is the bias plus rows from the
+    /// first block with any queen on the board and from the second without,
+    /// summed here straight from the weights.
+    #[test]
+    fn queen_split_selects_block() {
+        let _space = crate::threats::FEATURE_SPACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::board::Board;
+        crate::init();
+        let mut net = match try_load_v9_net() {
+            Some(n) => n,
+            None => { eprintln!("Skipping queen split test: no net"); return; }
+        };
+        add_queenless_block(&mut net);
+        let h = net.hidden_size;
+        for (fen, second) in [
+            ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", false),
+            ("4k3/pp6/8/8/8/8/PP6/3QK3 w - - 0 1", false),
+            ("3qk3/pp6/8/8/8/8/PP6/4K3 w - - 0 1", false),
+            ("r3k2r/pp6/8/8/8/8/PP4K1/R6R b kq - 0 1", true),
+        ] {
+            let board = Board::from_fen(fen);
+            let mut acc = NNUEAccumulator::new(h);
+            acc.force_recompute(&net, &board);
+            for pov in [WHITE, BLACK] {
+                let mut want: Vec<i16> = net.input_biases[..h].to_vec();
+                for sq in 0..64u8 {
+                    let pt = board.piece_type_at(sq);
+                    if pt == NO_PIECE_TYPE { continue; }
+                    let color = if board.colors[WHITE as usize] >> sq & 1 != 0 { WHITE } else { BLACK };
+                    let row = halfka_index_with(&net.king_bucket, &net.king_mirror, pov,
+                                                board.king_sq(pov), color, pt, sq)
+                        + if second { net.num_king_buckets * 768 } else { 0 };
+                    for j in 0..h { want[j] = want[j].wrapping_add(net.input_weights[row * h + j]); }
+                }
+                assert_eq!(acc.psq.view(acc.top, pov as usize), &want[..], "{} pov {}", fen, pov);
+            }
+        }
+    }
+
     /// Deterministic PSQ fuzzer: plays random legal games from several
     /// positions, after each move compares the incremental PSQ
     /// accumulator (push(dirty) + materialize) against a full refresh
@@ -9643,10 +9732,6 @@ mod tests {
         let _space = crate::threats::FEATURE_SPACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Net loading mutates the process-global EMIT_XRAY — serialize with
         // every other net-loading test (see fuzz_eval_mirror_symmetry).
-        use crate::board::Board;
-        use crate::movegen::generate_legal_moves;
-        use crate::search::build_dirty_piece;
-        use crate::types::move_from;
 
         crate::init();
 
@@ -9660,6 +9745,19 @@ mod tests {
             Ok(n) => n,
             Err(e) => { eprintln!("Skipping PSQ fuzzer: {}", e); return; }
         };
+        fuzz_psq_games(&net);
+        // Again with a queen split: trades, king captures and promotions
+        // change the PSQ block.
+        let mut net = net;
+        if net.queenless_block == 0 { add_queenless_block(&mut net); }
+        fuzz_psq_games(&net);
+    }
+
+    fn fuzz_psq_games(net: &NNUENet) {
+        use crate::board::Board;
+        use crate::movegen::generate_legal_moves;
+        use crate::search::build_dirty_piece;
+        use crate::types::move_from;
         let h = net.hidden_size;
 
         const START_FENS: &[&str] = &[
@@ -9698,7 +9796,7 @@ mod tests {
                 let mut board = Board::from_fen(fen);
 
                 let mut acc = NNUEAccumulator::new(h);
-                acc.force_recompute(&net, &board);
+                acc.force_recompute(net, &board);
 
                 for ply in 0..MAX_PLIES {
                     let legal = generate_legal_moves(&board);
@@ -9713,18 +9811,18 @@ mod tests {
                     let us = board.side_to_move;
                     let moved_pt = board.piece_type_at(move_from(mv));
                     let captured_pt = board.captured_piece_type(mv);
-                    let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt, &board.castle_rooks, &net);
+                    let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt, board.pieces[QUEEN as usize], &board.castle_rooks, net);
 
                     let ok = board.make_move(mv);
                     assert!(ok, "psq fuzz {} game {} ply {}: move {} illegal?",
                         fen_idx, game, ply, crate::types::move_to_uci(mv));
 
                     acc.push(dirty);
-                    acc.materialize(&net, &board);
+                    acc.materialize(net, &board);
 
                     // Reference: fresh accumulator, full refresh on post-move board.
                     let mut ref_acc = NNUEAccumulator::new(h);
-                    ref_acc.force_recompute(&net, &board);
+                    ref_acc.force_recompute(net, &board);
 
                     let got_w = acc.psq.view(acc.top, WHITE as usize);
                     let got_b = acc.psq.view(acc.top, BLACK as usize);
@@ -9824,17 +9922,24 @@ mod tests {
     #[test]
     fn fuzz_fused_threat_accumulator() {
         let _space = crate::threats::FEATURE_SPACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        use crate::board::Board;
-        use crate::movegen::generate_legal_moves;
-        use crate::search::build_dirty_piece;
-        use crate::threat_accum::ThreatStack;
-        use crate::types::move_from;
 
         crate::init();
         let net = match try_load_v9_net() {
             Some(n) if n.has_threats && n.l1_size > 0 => n,
             _ => { eprintln!("Skipping fused fuzzer: no threat net available"); return; }
         };
+        fuzz_fused_walks(&net);
+        let mut net = net;
+        if net.queenless_block == 0 { add_queenless_block(&mut net); }
+        fuzz_fused_walks(&net);
+    }
+
+    fn fuzz_fused_walks(net: &NNUENet) {
+        use crate::board::Board;
+        use crate::movegen::generate_legal_moves;
+        use crate::search::build_dirty_piece;
+        use crate::threat_accum::ThreatStack;
+        use crate::types::move_from;
         let h = net.hidden_size;
         let nf = net.num_threat_features;
 
@@ -9872,7 +9977,7 @@ mod tests {
                     ts.pp_features = net.num_pawn_pair_features;
                     let mut acc = NNUEAccumulator::new(h);
                     acc.set_threat_fusion(true);
-                    acc.materialize_with(&net, &board, Some(&mut ts));
+                    acc.materialize_with(net, &board, Some(&mut ts));
 
                     let mut null_stack: Vec<bool> = Vec::new();
                     for step in 0..300usize {
@@ -9914,7 +10019,8 @@ mod tests {
                             let moved_pt = board.piece_type_at(move_from(mv));
                             let captured_pt = board.captured_piece_type(mv);
                             let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt,
-                                                          &board.castle_rooks, &net);
+                                                          board.pieces[QUEEN as usize],
+                                                          &board.castle_rooks, net);
                             acc.push(dirty);
                             ts.push(NO_MOVE, NO_PIECE_TYPE);
                             assert!(board.make_move(mv));
@@ -9927,14 +10033,14 @@ mod tests {
 
                         let before = (acc.stats_incremental_updates, acc.stats_full_rebuilds,
                                       acc.stats_cached_skips, acc.stats_block_swaps);
-                        acc.materialize_with(&net, &board, Some(&mut ts));
+                        acc.materialize_with(net, &board, Some(&mut ts));
                         stats[0] += acc.stats_incremental_updates - before.0;
                         stats[1] += acc.stats_full_rebuilds - before.1;
                         stats[2] += acc.stats_cached_skips - before.2;
                         stats[3] += acc.stats_block_swaps - before.3;
 
                         let mut psq_ref = NNUEAccumulator::new(h);
-                        psq_ref.force_recompute(&net, &board);
+                        psq_ref.force_recompute(net, &board);
                         let mut t_ref = ThreatStack::new(h);
                         t_ref.active = true;
                         t_ref.pp_features = net.num_pawn_pair_features;
@@ -9954,7 +10060,7 @@ mod tests {
                         // Same answer through a fused force_recompute.
                         let mut fused_ref = NNUEAccumulator::new(h);
                         fused_ref.set_threat_fusion(true);
-                        fused_ref.force_recompute(&net, &board);
+                        fused_ref.force_recompute(net, &board);
                         for pov in [WHITE as usize, BLACK as usize] {
                             assert_eq!(fused_ref.psq.view(fused_ref.top, pov), acc.psq.view(acc.top, pov));
                         }
@@ -10018,7 +10124,7 @@ mod tests {
             let us = board.side_to_move;
             let moved_pt = board.piece_type_at(crate::types::move_from(mv));
             let captured_pt = board.captured_piece_type(mv);
-            let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt, &board.castle_rooks, &net);
+            let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt, board.pieces[QUEEN as usize], &board.castle_rooks, &net);
             assert!(board.make_move(mv), "Finny test line: make_move failed for {}", uci);
             acc.push(dirty);
             acc.materialize(&net, &board);
@@ -10106,7 +10212,7 @@ mod tests {
             let moved_pt = board.piece_type_at(from);
             let captured_pt = board.piece_type_at(to);
             assert_eq!(captured_pt, NO_PIECE_TYPE, "king march: no captures expected");
-            let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt, &board.castle_rooks, &net);
+            let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt, board.pieces[QUEEN as usize], &board.castle_rooks, &net);
 
             let ok = board.make_move(mv);
             assert!(ok, "king march step {}: move illegal {}→{}", i, from, to);

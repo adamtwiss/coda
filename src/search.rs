@@ -2713,7 +2713,8 @@ fn tt_cutoff_child_disagrees(
 }
 
 /// Build a DirtyPiece for lazy NNUE accumulator update.
-/// `us` is the side to move BEFORE the move.
+/// `us` is the side to move and `queens` the queens of both colours BEFORE
+/// the move.
 /// `net`: NNUE net whose king-bucket layout determines bucket/mirror
 ///   changes on king moves. Must be the same net that will later apply
 ///   the DirtyPiece to the accumulator; using the wrong net here produces
@@ -2729,6 +2730,7 @@ pub fn build_dirty_piece(
     us: u8,
     moved_pt: u8,
     captured_pt: u8,
+    queens: Bitboard,
     castle_rooks: &[u8; 4],
     net: &crate::nnue::NNUENet,
 ) -> DirtyPiece {
@@ -2738,6 +2740,18 @@ pub fn build_dirty_piece(
     } else {
         (captured_pt, (0, 0))
     };
+
+    // Queen-split nets keep separate PSQ rows for queenless positions: taking
+    // the last queen, or promoting to the first one, moves both perspectives
+    // to the other rows. The recompute record carries no changes, which also
+    // keeps a king that takes the last queen out of the block swap.
+    if net.queenless_block != 0 && (queens == 0 || captured_pt == QUEEN) {
+        let left = if captured_pt == QUEEN { queens & !(1u64 << move_to(mv)) } else { queens };
+        let after = left != 0 || (is_promotion(mv) && promotion_piece_type(mv) == QUEEN);
+        if after != (queens != 0) {
+            return DirtyPiece::recompute();
+        }
+    }
     let d = DirtyPiece::of_move(mv, us, moved_pt, captured_pt, rook);
 
     if moved_pt == KING {
@@ -6596,7 +6610,7 @@ fn negamax(
             let pc_moved_piece = board.piece_at(move_from(mv));
             let pc_captured_pt = board.captured_piece_type(mv);
             let pc_dirty = if let Some(net) = info.nnue_net.as_deref() {
-                build_dirty_piece(mv, board.side_to_move, pc_moved_pt, pc_captured_pt, &board.castle_rooks, net)
+                build_dirty_piece(mv, board.side_to_move, pc_moved_pt, pc_captured_pt, board.pieces[QUEEN as usize], &board.castle_rooks, net)
             } else { DirtyPiece::recompute() };
 
             info.tt.prefetch(board.key_after(mv));
@@ -7146,7 +7160,7 @@ let singular_beta = tt_score_local - depth;
 
         // Build NNUE dirty piece info BEFORE make_move
         let dirty = if let Some(net) = info.nnue_net.as_deref() {
-            build_dirty_piece(mv, us, moved_pt, captured_pt, &board.castle_rooks, net)
+            build_dirty_piece(mv, us, moved_pt, captured_pt, board.pieces[QUEEN as usize], &board.castle_rooks, net)
         } else { DirtyPiece::recompute() };
 
         // Push NNUE accumulator
@@ -8507,7 +8521,7 @@ fn quiescence_evasions(
         let qs_moved_pt = board.piece_type_at(move_from(mv));
         let qs_captured_pt = board.captured_piece_type(mv);
         let qs_dirty = if let Some(net) = info.nnue_net.as_deref() {
-            build_dirty_piece(mv, board.side_to_move, qs_moved_pt, qs_captured_pt, &board.castle_rooks, net)
+            build_dirty_piece(mv, board.side_to_move, qs_moved_pt, qs_captured_pt, board.pieces[QUEEN as usize], &board.castle_rooks, net)
         } else { DirtyPiece::recompute() };
 
         if qs_safe_ply <= MAX_PLY {
@@ -8630,7 +8644,7 @@ fn quiescence_captures(
         let qs_moved_pt = board.piece_type_at(move_from(mv));
         let qs_captured_pt = board.captured_piece_type(mv);
         let qs_dirty = if let Some(net) = info.nnue_net.as_deref() {
-            build_dirty_piece(mv, board.side_to_move, qs_moved_pt, qs_captured_pt, &board.castle_rooks, net)
+            build_dirty_piece(mv, board.side_to_move, qs_moved_pt, qs_captured_pt, board.pieces[QUEEN as usize], &board.castle_rooks, net)
         } else { DirtyPiece::recompute() };
 
         {
