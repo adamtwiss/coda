@@ -180,7 +180,7 @@ tunables!(
     // Futility margin: base + per-depth, compared against alpha at the
     // frontier. History adjusts the effective lmr_depth used here, so these
     // interact with the LMR history terms — retune the pair together.
-    (FUT_BASE, 88, 0, 200, 9.0, true),
+    (FUT_BASE, 91, 0, 200, 9.0, true),
     (FUT_PER_DEPTH, 96, 40, 250, 10.5, true),
     // Strong-history exemption for quiet futility: a quiet whose main history
     // exceeds this is never futility-pruned. It was the hardcoded literal 12000
@@ -192,12 +192,25 @@ tunables!(
     // One SPSA step either way changes under 0.04% of futility prunes, so
     // in core SPSA it would only add gradient noise. Kept at its value.
     (FUT_LMR_DEPTH, 15, 6, 24, 2.0, false),
+    // History-folded quiet pruning depth (futility + SEE-quiet). The depth these
+    // gates use is the LMR-table depth shifted by the move's history composite
+    // (the same composite and the same history-per-ply exchange rate LMR uses:
+    // seeded at LMR_HIST_DIV), and it may fall below one. Bad-history quiets
+    // are then pruned as if shallower; a strong-history quiet as if deeper (never
+    // past the node depth). PRUNE_D_FLOOR bounds how far below zero it goes.
+    // Tune as a cluster with FUT_* / SEE_QUIET_MULT: the depth change alone
+    // shifts every margin.
+    (PRUNE_HIST_DIV, 23272, 1500, 100000, 4900.0, true),
+    (PRUNE_D_FLOOR, -3, -10, 1, 1.0, true),
+    // Percent of LMR's estimated reduction (table + node terms) the pruning
+    // depth subtracts.
+    (PRUNE_NODE_PCT, 52, 40, 200, 12.0, true),
     // Move-count term: later quiets get a tighter futility margin. Default
     // FUT_PER_DEPTH / 8 — one depth-ply of margin per eight moves; capped at
     // the depth term so the margin never drops below FUT_BASE. Futility is
     // evaluated per move across the quiet tail; LMP still bulk-skips.
     (FUT_MC_PER_MOVE, 13, 0, 40, 2.0, true),
-    (SEE_QUIET_MULT, 18, 5, 80, 3.75, true),
+    (SEE_QUIET_MULT, 21, 5, 80, 3.75, true),
     // Endgame endpoint of SEE_QUIET_MULT (which is the middlegame endpoint),
     // blended on `phase_material` between PHASE_MAT_LO and PHASE_MAT_HI. Same
     // range and c_end as SEE_QUIET_MULT. Value 14 is from an SPSA run on an
@@ -6894,7 +6907,37 @@ fn negamax(
         // Estimated LMR depth for pre-MakeMove pruning (SEE quiet, futility).
         // Computed once and shared — no depth ceiling; at high depths lmr_d
         // collapses to 1, so thresholds naturally become permissive.
-        let lmr_d = if move_count > 1 && depth >= 2 {
+        //
+        // Quiets: the depth is history-folded (see PRUNE_HIST_DIV) and may go
+        // below one, down to PRUNE_D_FLOOR. Captures keep the table-only form.
+        let lmr_d = if !is_cap && !is_promo && depth >= 2 {
+            // LMR's own estimate for this move: the table, plus the node-level
+            // terms quiet LMR applies (window, cut node, improving, tt_pv, noisy
+            // TT move). Without them the pruning depth never fell below ~1.
+            let r_centi = if move_count > 1 {
+                let mut r = lmr_reduction((depth as usize).min(63) as i32, (move_count as usize).min(63) as i32);
+                if beta - alpha > 1 {
+                    r -= LMR_SCALE;
+                } else if cut_node {
+                    r += tp(&LMR_CUTNODE_BUMP_CENTI) + ((tt_move == NO_MOVE) as i32) * LMR_SCALE;
+                }
+                if improving { r -= LMR_SCALE; }
+                if tt_pv { r -= LMR_SCALE; }
+                if tt_move_noisy { r += LMR_SCALE; }
+                r * tp(&PRUNE_NODE_PCT) / 100
+            } else { 0 };
+            let gp = go_piece(board.piece_at(from));
+            let mut hs = info.history.main_score(from, to, enemy_attacks) * 2;
+            if prev_piece_for_cont < crate::movepicker::CONT_PLANES {
+                hs += info.cont.t[prev_piece_for_cont][prev_to_for_cont as usize][gp][to as usize].load(Ordering::Relaxed) as i32;
+            }
+            if prev2_piece_for_cont < crate::movepicker::CONT_PLANES {
+                hs += info.cont.t[prev2_piece_for_cont][prev2_to_for_cont as usize][gp][to as usize].load(Ordering::Relaxed) as i32 / 2;
+            }
+            hs += info.pawn_hist[ph_idx][gp][to as usize] as i32;
+            let d_centi = depth * LMR_SCALE - r_centi + hs * LMR_SCALE / tp(&PRUNE_HIST_DIV);
+            d_centi.div_euclid(LMR_SCALE).clamp(tp(&PRUNE_D_FLOOR), depth)
+        } else if move_count > 1 && depth >= 2 {
             // Table is centi-ply; gates want integer plies (floor = old value).
             let r = lmr_reduction((depth as usize).min(63) as i32, (move_count as usize).min(63) as i32) / LMR_SCALE;
             if r > 0 { (depth - r).max(1) } else { depth }
@@ -6915,10 +6958,10 @@ fn negamax(
             && lmr_d <= tp(&FUT_LMR_DEPTH)
         {
             let main_hist = info.history.main_score(from, to, enemy_attacks);
-            let hist_adj = main_hist / 128;
+            // History now enters through lmr_d (history-folded), not the margin.
             let threats_adj = any_threat_count * tp(&FUT_THREATS_MARGIN);
-            let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d * tp(&FUT_PER_DEPTH));
-            let futility_value = static_eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH) + hist_adj + threats_adj - mc_adj;
+            let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d.max(0) * tp(&FUT_PER_DEPTH));
+            let futility_value = static_eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH) + threats_adj - mc_adj;
             // Direct-check carve-out + strong-history exemption: a move that
             // gives check, or one our own history rates highly, is not futile.
             if futility_value <= alpha && main_hist < tp(&FUT_HIST_EXEMPT) && !board.gives_direct_check(mv) {
@@ -6941,7 +6984,8 @@ fn negamax(
             && beta < MATE_IN_MAX_PLY  // forced-win guard: don't SEE-prune quiets while proving a win
             && FEAT_SEE_PRUNE.load(Ordering::Relaxed)
         {
-            let see_quiet_threshold = -see_quiet_mult * lmr_d * lmr_d;
+            let sd = lmr_d.max(0); // a negative pruning depth must not loosen SEE
+            let see_quiet_threshold = -see_quiet_mult * sd * sd;
             if !see_ge(board, mv, see_quiet_threshold) {
                 trace_gate!(info, board.hash, ply, mv, "see_quiet", depth, move_count);
                 info.stats.see_prunes += 1;
