@@ -180,8 +180,8 @@ tunables!(
     // Futility margin: base + per-depth, compared against alpha at the
     // frontier. History adjusts the effective lmr_depth used here, so these
     // interact with the LMR history terms — retune the pair together.
-    (FUT_BASE, 91, 0, 200, 9.0, true),
-    (FUT_PER_DEPTH, 96, 40, 250, 10.5, true),
+    (FUT_BASE, 86, 0, 200, 9.0, true),
+    (FUT_PER_DEPTH, 95, 40, 250, 10.5, true),
     // Strong-history exemption for quiet futility: a quiet whose main history
     // exceeds this is never futility-pruned. It was the hardcoded literal 12000
     // sitting inside the gate at search.rs while every other term around it was
@@ -200,23 +200,23 @@ tunables!(
     // past the node depth). PRUNE_D_FLOOR bounds how far below zero it goes.
     // Tune as a cluster with FUT_* / SEE_QUIET_MULT: the depth change alone
     // shifts every margin.
-    (PRUNE_HIST_DIV, 23272, 1500, 100000, 4900.0, true),
+    (PRUNE_HIST_DIV, 25355, 1500, 100000, 4900.0, true),
     (PRUNE_D_FLOOR, -3, -10, 1, 1.0, true),
     // Percent of LMR's estimated reduction (table + node terms) the pruning
     // depth subtracts.
-    (PRUNE_NODE_PCT, 52, 40, 200, 12.0, true),
+    (PRUNE_NODE_PCT, 53, 40, 200, 12.0, true),
     // Move-count term: later quiets get a tighter futility margin. Default
     // FUT_PER_DEPTH / 8 — one depth-ply of margin per eight moves; capped at
     // the depth term so the margin never drops below FUT_BASE. Futility is
     // evaluated per move across the quiet tail; LMP still bulk-skips.
     (FUT_MC_PER_MOVE, 13, 0, 40, 2.0, true),
-    (SEE_QUIET_MULT, 21, 5, 80, 3.75, true),
+    (SEE_QUIET_MULT, 20, 5, 80, 3.75, true),
     // Endgame endpoint of SEE_QUIET_MULT (which is the middlegame endpoint),
     // blended on `phase_material` between PHASE_MAT_LO and PHASE_MAT_HI. Same
     // range and c_end as SEE_QUIET_MULT. Value 14 is from an SPSA run on an
     // endgame-only book (#4876; two UHO control tunes held the middlegame
     // value at ~18). Non-core.
-    (SEE_QUIET_MULT_END, 14, 5, 80, 3.75, false),
+    (SEE_QUIET_MULT_END, 15, 5, 80, 3.75, false),
     // Phase-blend ramp on `phase_material` (full board = 7974), shared by the
     // LMP_BASE and SEE_QUIET_MULT endgame endpoints. At or below LO the
     // endgame endpoint applies, at or above HI the middlegame one.
