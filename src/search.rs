@@ -399,19 +399,14 @@ tunables!(
     // victim value = 0.99 pawns (non-zero on 25% of them), so 50.6 / 0.99
     // = 51 centi per pawn. The range tops out at the full rate.
     (LMR_CAP_VICTIM_CENTI, 50, 0, 92, 4.0, true),
-    // Two independent degrees of freedom on the LMR curve, both in centi-ply
-    // (they need the fractional accumulator to express):
-    //
-    //   BASE      shifts the curve's INTERCEPT — a constant offset on every
-    //             reduction.
-    //   DECAY_NUM changes the curve's SHAPE — multiplicative all-node
-    //             inflation `r += r*NUM/(256d+285)`, so proportionally MORE
-    //             reduction shallow and LESS deep. A flat +1-ply all-node
-    //             bump is the wrong shape for this.
-    (LMR_BASE_CENTI, 49, 0, 120, 6.0, true),
-    (LMR_ALLNODE_DECAY_NUM, 314, 0, 1600, 80.0, true),
+    // Constant offset on every quiet LMR reduction, in centi-ply.
+    (LMR_BASE_CENTI, 50, 0, 120, 6.0, true),
+    // All-node LMR bump, in centi-ply; the all-node partner of the cut-node
+    // bump below. Seeded at half a ply, midway between no bump and the flat +1
+    // ply Coda used originally; placed by SPSA.
+    (LMR_ALLNODE_BUMP_CENTI, 52, 0, 100, 8.0, true),
     // Cut-node LMR bump, in centi-ply. Cut nodes reduce by this amount
-    // (plus a further ply with no TT move); all-nodes keep +1.
+    // (plus a further ply with no TT move).
     (LMR_CUTNODE_BUMP_CENTI, 253, 100, 500, 40.0, true),
     // LMR correction terms — sub-ply, in centi-ply, needing the fractional
     // accumulator to express. Kept small because Coda's ln(d)·ln(m) base
@@ -436,7 +431,7 @@ tunables!(
     // all-nodes). Seeded below source values for the double-counting reason
     // above. The >2 threshold is fixed, not a knob.
     (LMR_CUTOFF_CNT_CENTI, 56, 0, 250, 12.0, true),
-    (LMR_CUTOFF_ALLNODE_CENTI, 22, 0, 150, 8.0, true),
+    (LMR_CUTOFF_ALLNODE_CENTI, 15, 0, 150, 8.0, true),
     // Minimum depth at which singular extension is attempted. Too low and
     // singular_depth is itself too shallow to judge singularity reliably.
     (SE_DEPTH_10X, 44, 40, 200, 20.0, true),
@@ -7273,18 +7268,12 @@ let singular_beta = tt_score_local - depth;
                 // to reduce substantially harder at cut nodes, harder still when
                 // there is no TT move, and less at all-nodes. Coda's form: cut
                 // nodes get the tunable LMR_CUTNODE_BUMP (+1 if no TT move),
-                // all-nodes keep +1. The magnitudes are ours and SPSA owns them.
+                // all-nodes the smaller LMR_ALLNODE_BUMP.
                 if !is_pv {
                     reduction += if cut_node {
                         tp(&LMR_CUTNODE_BUMP_CENTI) + ((tt_move == NO_MOVE) as i32) * LMR_SCALE
                     } else {
-                        // Depth-decaying all-node inflation (SF shape): the
-                        // flat +1 ply reduced the deep tree as hard as the
-                        // shallow one; proportional-and-decaying reduces more
-                        // shallow, less deep. `reduction` here is the raw
-                        // table value (PV subtraction can't have fired at an
-                        // all-node), matching SF applying it to r.
-                        reduction * tp(&LMR_ALLNODE_DECAY_NUM) / (256 * depth + 285)
+                        tp(&LMR_ALLNODE_BUMP_CENTI)
                     };
                 }
 
