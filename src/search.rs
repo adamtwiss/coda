@@ -591,6 +591,11 @@ tunables!(
     (HIST_MALUS_MULT, 498, 50, 900, 40.0, true),
     (HIST_MALUS_OFFSET, 31, 0, 400, 25.0, false),
     (HIST_MALUS_MAX, 1107, 500, 4000, 175.0, true),
+    // Percent of history_malus() charged to the opponent's quiet move's
+    // continuation entry when the TT score cuts the node. This update runs on
+    // every TT cutoff with no search of our own behind it, and the full malus
+    // lost Elo here (#2316). Seeded midway between none and full; placed by SPSA.
+    (TTCUT_MALUS_PCT, 49, 0, 100, 8.0, true),
     (CAP_HIST_MALUS_MULT, 295, 50, 900, 40.0, true),
     (CAP_HIST_MALUS_BASE, 26, 0, 400, 25.0, false),
     (CAP_HIST_MALUS_MAX, 2339, 500, 4000, 175.0, true),
@@ -6038,7 +6043,7 @@ fn negamax(
                                 && our_gp < crate::movepicker::CONT_PLANES
                                 && opp_to < 64 && our_to < 64
                             {
-                                let malus = -((155 * depth).min(385));
+                                let malus = -(history_malus(depth) * tp(&TTCUT_MALUS_PCT) / 100);
                                 History::update_shared_cont(
                                     &info.cont.t[our_gp][our_to][opp_gp][opp_to],
                                     malus,
