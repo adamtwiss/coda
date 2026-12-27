@@ -165,10 +165,11 @@ pub unsafe fn collect_refresh_rows(
 
 /// Per-ply pawn-pair deltas. A separate list from `DeltaVec` because
 /// `RawThreatDelta` is attacker/victim-shaped; see pawn_pair.rs.
+/// Active length lives in `ThreatMeta::pp_len` so `push` and non-pawn moves
+/// never touch this 43 KB side array.
 #[derive(Clone, Copy)]
 pub struct PPDeltaVec {
     data: [crate::pawn_pair::PawnPairDelta; crate::pawn_pair::MAX_PAWN_PAIR_DELTAS],
-    len: usize,
 }
 
 impl Default for PPDeltaVec {
@@ -180,22 +181,19 @@ impl PPDeltaVec {
         Self {
             data: [crate::pawn_pair::PawnPairDelta::ZERO;
                    crate::pawn_pair::MAX_PAWN_PAIR_DELTAS],
-            len: 0,
         }
     }
     #[inline]
-    pub fn copy_from_slice(&mut self, src: &[crate::pawn_pair::PawnPairDelta]) {
+    pub fn copy_from_slice(&mut self, src: &[crate::pawn_pair::PawnPairDelta]) -> u8 {
         // MAX_PAWN_PAIR_DELTAS is a proven bound (see pawn_pair.rs), not a
         // heuristic, so a breach is a logic error rather than a rare position.
         debug_assert!(src.len() <= self.data.len(),
             "pawn-pair delta overflow: {} > {}", src.len(), self.data.len());
         let n = src.len().min(self.data.len());
         self.data[..n].copy_from_slice(&src[..n]);
-        self.len = n;
+        n as u8
     }
-    #[inline] pub fn as_slice(&self) -> &[crate::pawn_pair::PawnPairDelta] { &self.data[..self.len] }
-    #[inline] pub fn clear(&mut self) { self.len = 0; }
-    #[inline] pub fn is_empty(&self) -> bool { self.len == 0 }
+    #[inline] pub fn as_slice_len(&self, len: u8) -> &[crate::pawn_pair::PawnPairDelta] { &self.data[..len as usize] }
 }
 
 /// Fixed-capacity array (no heap, like ArrayVec but simpler).
@@ -286,10 +284,15 @@ pub struct ThreatMeta {
     /// Cached `deltas[ply].overflowed()` so `replay_blocked` and `can_update`
     /// never need to touch the parallel `deltas` array.
     pub delta_overflowed: bool,
+    /// Number of valid pawn-pair deltas in `pp_delta[ply]` (0..=64). Keeping
+    /// the length in `ThreatMeta` avoids touching the 43 KB `pp_delta` array
+    /// on `push()` and on non-pawn moves.
+    pub pp_len: u8,
     /// Per-perspective accuracy flags (standalone non-fused `ThreatStack` path)
     pub accurate: [bool; 2],
     /// Diagnostic (profile-threats only): whether this generation instance's
     /// deltas were ever replayed.
+    #[cfg(feature = "profile-threats")]
     pub consumed: bool,
 }
 
@@ -308,7 +311,9 @@ impl ThreatMeta {
             captured: NO_PIECE_TYPE,
             deltas_valid: false,
             delta_overflowed: false,
+            pp_len: 0,
             accurate: [false; 2],
+            #[cfg(feature = "profile-threats")]
             consumed: false,
         }
     }
@@ -433,7 +438,12 @@ impl ThreatStack {
     #[inline(never)]
     fn absorb_pawn_pair_deltas(&mut self, board: &crate::board::Board) {
         let i = self.index;
-        self.pp_delta[i].copy_from_slice(&board.pawn_pair_deltas);
+        let len = if board.pawn_pair_deltas.is_empty() {
+            0
+        } else {
+            self.pp_delta[i].copy_from_slice(&board.pawn_pair_deltas)
+        };
+        self.meta[i].pp_len = len;
     }
 
     /// Give every entry in `from_ply..=self.index` its deltas, regenerating any
@@ -534,23 +544,22 @@ impl ThreatStack {
             crate::threats::emit_post_move_deltas(
                 post, &board.castle_rooks, color, mv, pt_post, &mut scratch);
 
+            let mut pp_len = 0u8;
             if top_plain_quiet {
                 // The only ply, and quiet: fully emitted by its post-move step,
                 // so no scratch state was made. Pawn-pair deltas read the
                 // PRE-move pawn set, which differs from the board only in the
                 // moving pawn's two squares.
                 debug_assert!(p == to_ply && !stepped);
-                if pp_on {
-                    if pt_post == PAWN {
-                        let fromto = (1u64 << move_from(mv)) | (1u64 << move_to(mv));
-                        let mut colors = board.colors;
-                        colors[color as usize] ^= fromto;
-                        crate::pawn_pair::push_pawn_pair_deltas(
-                            &mut pp, board.pieces[PAWN as usize] ^ fromto, &colors,
-                            color, mv, captured, PAWN);
-                        self.pp_delta[p].copy_from_slice(&pp);
-                    } else {
-                        self.pp_delta[p].clear();
+                if pp_on && pt_post == PAWN {
+                    let fromto = (1u64 << move_from(mv)) | (1u64 << move_to(mv));
+                    let mut colors = board.colors;
+                    colors[color as usize] ^= fromto;
+                    crate::pawn_pair::push_pawn_pair_deltas(
+                        &mut pp, board.pieces[PAWN as usize] ^ fromto, &colors,
+                        color, mv, captured, PAWN);
+                    if !pp.is_empty() {
+                        pp_len = self.pp_delta[p].copy_from_slice(&pp);
                     }
                 }
             } else {
@@ -558,7 +567,8 @@ impl ThreatStack {
                     &mut st, color, mv, captured, pt_post, &mut scratch);
                 stepped = true;
                 // `st` is now this ply's pre-move state, which is what the
-                // pawn-pair generator reads.
+                // pawn-pair generator reads. Non-pawn moves that neither capture
+                // a pawn nor play en passant produce zero pawn-pair deltas.
                 if pp_on {
                     let flags = move_flags(mv);
                     let pt_pre = if flags == FLAG_CASTLE {
@@ -568,10 +578,14 @@ impl ThreatStack {
                     } else {
                         pt_post
                     };
-                    crate::pawn_pair::push_pawn_pair_deltas(
-                        &mut pp, st.pieces[PAWN as usize], &st.colors,
-                        color, mv, captured, pt_pre);
-                    self.pp_delta[p].copy_from_slice(&pp);
+                    if pt_pre == PAWN || captured == PAWN || flags == FLAG_EN_PASSANT {
+                        crate::pawn_pair::push_pawn_pair_deltas(
+                            &mut pp, st.pieces[PAWN as usize], &st.colors,
+                            color, mv, captured, pt_pre);
+                        if !pp.is_empty() {
+                            pp_len = self.pp_delta[p].copy_from_slice(&pp);
+                        }
+                    }
                 }
             }
 
@@ -581,6 +595,7 @@ impl ThreatStack {
             let meta = &mut self.meta[p];
             meta.deltas_valid = true;
             meta.delta_overflowed = overflowed;
+            meta.pp_len = pp_len;
             if overflowed {
                 ok = false;
             }
@@ -601,22 +616,16 @@ impl ThreatStack {
                 self.values.push(ThreatValues::new());
             }
         }
-        // The pawn-pair side array is only touched when the net has the
-        // block: with pp_features == 0 nothing reads it (every consumer is
-        // gated the same way), so the per-push clear would be a wasted store
-        // into a 40 KB array that is otherwise cold. Entries left behind by an
-        // earlier pawn-pair net are wiped once when pp_features changes, in
-        // ensure_computed.
-        if self.pp_features > 0 {
-            if self.index >= self.pp_delta.len() {
-                self.pp_delta.push(PPDeltaVec::new());
-            }
-            self.pp_delta[self.index].clear();
+        // Keep pp_delta sized for deep plies without touching it on push:
+        // meta.pp_len = 0 logically clears the slot inside L1.
+        if self.pp_features > 0 && self.index >= self.pp_delta.len() {
+            self.pp_delta.push(PPDeltaVec::new());
         }
         let meta = &mut self.meta[self.index];
         meta.accurate = [false; 2];
         meta.deltas_valid = false;
         meta.delta_overflowed = false;
+        meta.pp_len = 0;
         meta.mv = mv;
         meta.moved_pt = moved_pt;
         #[cfg(feature = "profile-threats")]
@@ -718,7 +727,11 @@ impl ThreatStack {
         }
         debug_assert!(meta.deltas_valid);
         let pp: &[crate::pawn_pair::PawnPairDelta] =
-            if self.pp_features > 0 { self.pp_delta[ply].as_slice() } else { &[] };
+            if self.pp_features > 0 && meta.pp_len > 0 {
+                self.pp_delta[ply].as_slice_len(meta.pp_len)
+            } else {
+                &[]
+            };
         (self.deltas[ply].as_slice(), pp)
     }
 
@@ -798,8 +811,9 @@ impl ThreatStack {
                 crate::threats::apply_stats::record_first_consume();
             }
 
+            let pp_len = if pp_on { self.meta[ply].pp_len } else { 0 };
             let nothing_to_do = (entry_mv == NO_MOVE || self.deltas[ply].is_empty())
-                && (!pp_on || self.pp_delta[ply].is_empty());
+                && pp_len == 0;
             if nothing_to_do {
                 let (prev, curr) = self.values.split_at_mut(ply);
                 curr[0].0[p][..h].copy_from_slice(&prev[ply - 1].0[p][..h]);
@@ -807,7 +821,7 @@ impl ThreatStack {
                 let Self { values, deltas, pp_delta, .. } = self;
                 let (prev, curr) = values.split_at_mut(ply);
                 let pp_slice: &[crate::pawn_pair::PawnPairDelta] =
-                    if pp_on { pp_delta[ply].as_slice() } else { &[] };
+                    if pp_len > 0 { pp_delta[ply].as_slice_len(pp_len) } else { &[] };
                 unsafe {
                     crate::threats::apply_threat_deltas(
                         &mut curr[0].0[p][..h],
@@ -850,12 +864,13 @@ impl ThreatStack {
                 crate::threats::apply_stats::record_first_consume();
             }
 
+            let pp_len = if pp_on { self.meta[ply].pp_len } else { 0 };
             let Self { values, deltas, pp_delta, .. } = self;
             let (prev, curr) = values.split_at_mut(ply);
             let prev_vals = &prev[ply - 1].0;
             let curr_vals = &mut curr[0].0;
             let pp_slice: &[crate::pawn_pair::PawnPairDelta] =
-                if pp_on { pp_delta[ply].as_slice() } else { &[] };
+                if pp_len > 0 { pp_delta[ply].as_slice_len(pp_len) } else { &[] };
 
             if (entry_mv == NO_MOVE || deltas[ply].is_empty()) && pp_slice.is_empty() {
                 curr_vals[WHITE as usize][..h]
@@ -904,7 +919,7 @@ impl ThreatStack {
                           num_pp: usize, board: &crate::board::Board) {
         if !self.active { return; }
         if num_pp != self.pp_features {
-            for d in self.pp_delta.iter_mut() { d.clear(); }
+            for m in self.meta.iter_mut() { m.pp_len = 0; }
             self.pp_features = num_pp;
         }
 
