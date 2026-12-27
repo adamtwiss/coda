@@ -400,14 +400,14 @@ tunables!(
     // = 51 centi per pawn. The range tops out at the full rate.
     (LMR_CAP_VICTIM_CENTI, 50, 0, 92, 4.0, true),
     // Constant offset on every quiet LMR reduction, in centi-ply.
-    (LMR_BASE_CENTI, 50, 0, 120, 6.0, true),
+    (LMR_BASE_CENTI, 48, 0, 120, 6.0, true),
     // All-node LMR bump, in centi-ply; the all-node partner of the cut-node
     // bump below. Seeded at half a ply, midway between no bump and the flat +1
     // ply Coda used originally; placed by SPSA.
-    (LMR_ALLNODE_BUMP_CENTI, 52, 0, 100, 8.0, true),
+    (LMR_ALLNODE_BUMP_CENTI, 54, 0, 100, 8.0, true),
     // Cut-node LMR bump, in centi-ply. Cut nodes reduce by this amount
     // (plus a further ply with no TT move).
-    (LMR_CUTNODE_BUMP_CENTI, 253, 100, 500, 40.0, true),
+    (LMR_CUTNODE_BUMP_CENTI, 243, 100, 500, 40.0, true),
     // LMR correction terms — sub-ply, in centi-ply, needing the fractional
     // accumulator to express. Kept small because Coda's ln(d)·ln(m) base
     // already carries a move-count term. Ranges run to 0 so SPSA can kill
