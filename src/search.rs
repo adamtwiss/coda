@@ -11,7 +11,7 @@ use crate::eval::{evaluate_nnue, see_value};
 use crate::nnue::DirtyPiece;
 use crate::movegen::generate_legal_moves;
 use crate::movepicker::*;
-use crate::see::see_ge;
+use crate::see::{see_ge_cached, SeePins};
 use crate::tt::*;
 use crate::types::*;
 
@@ -6511,52 +6511,48 @@ fn negamax(
 
     // (RFP moved above NMP — see pre-NMP site.)
 
-    // First reader of `pinned` (ProbCut, then the main move loop). The board
-    // is back in this node's position after NMP / razoring, so this equals the
-    // value it would have had at node entry.
-    let pinned = board.pinned();
+    // First reader of `pinned` (ProbCut, then the main move loop). Compute
+    // `(pinned, us_pinners)` together and seed the node-scoped `SeePins` cache
+    // so every subsequent SEE call at this node reuses `us` for free and
+    // computes `them` at most once.
+    let (pinned, us_pinners) = board.pinned_and_pinners();
+    let mut see_pins = SeePins::with_side(board.side_to_move, pinned, us_pinners);
 
-    // ProbCut: at moderate+ depths, if a shallow search of captures with
-    // raised beta confirms the position is winning, prune the node.
-    //
-    // Two subtleties in this gate:
-    // - !is_pv is required. SF/Obsidian/Berserk all restrict ProbCut to
-    //   non-PV nodes; pruning a PV node on a raised-beta shallow search is too
-    //   aggressive for a node whose score we need exactly.
-    // - the "TT says no chance" skip must use the PLY-ADJUSTED score and gate
-    //   on the bound type. A LOWER bound < probcut_beta means "score is AT
-    //   LEAST X" — not "no chance at probcut_beta", since the true score can
-    //   be much higher. Only UPPER/EXACT bounds are evidence of a ceiling.
-    let probcut_margin = (tp(&PROBCUT_MARGIN)
-        - (improving as i32) * tp(&PROBCUT_MARGIN_IMP))
-        .max(1);
-    let probcut_root_over = (info.root_depth - tp(&PROBCUT_ROOT_THRESH)).max(0);
-    let probcut_fade_span = tp(&PROBCUT_ROOT_FADE_10X).max(10);
-    let probcut_fade_num = (probcut_fade_span - 10 * probcut_root_over).clamp(0, probcut_fade_span);
-    let probcut_beta = beta + probcut_margin
-        + (tp(&PROBCUT_ROOT_MARGIN) * probcut_fade_num) / probcut_fade_span;
-    let probcut_min_depth_10x = tp(&PROBCUT_MIN_DEPTH_10X)
-        + (tp(&PROBCUT_ROOT_MIN_DEPTH_10X) * probcut_fade_num) / probcut_fade_span;
-    let probcut_min_depth = (probcut_min_depth_10x + 5) / 10;
-    let probcut_tt_noshot = if tt_has_search_bound(&tt_entry)
-        && tt_entry.depth >= depth - tp(&PROBCUT_TT_DEPTH_SLACK)
-    {
-        let adj_score = score_from_tt(tt_entry.score, ply, board.halfmove);
-        (tt_entry.flag == TT_FLAG_UPPER || tt_entry.flag == TT_FLAG_EXACT)
-            && adj_score < probcut_beta
-    } else {
-        false
-    };
-    if !in_check && ply > 0 && !is_pv && depth >= probcut_min_depth
-        && beta.abs() < MATE_IN_MAX_PLY  // skip for mate/TB scores
-        && info.ply_state[ply_u].excluded_move == NO_MOVE  // skip during SE verification
-        && !probcut_tt_noshot  // TT says no chance
-        && king_zone_pressure < tp10(&PROBCUT_KING_ZONE_MAX_10X)  // A3: skip in high-threat positions
+    // ProbCut: gate the fade/margin divisions and TT check behind the cheap
+    // node-level checks so ~80% of nodes pay zero divisions.
+    let probcut_beta_opt = if !in_check
+        && ply > 0
+        && !is_pv
+        && beta.abs() < MATE_IN_MAX_PLY
+        && info.ply_state[ply_u].excluded_move == NO_MOVE
         && FEAT_PROBCUT.load(Ordering::Relaxed)
     {
-        // The audit found no failed full-depth confirmations among sampled
-        // promotions. Give promotion candidates a modestly lower threshold
-        // without changing ordinary captures.
+        let probcut_root_over = (info.root_depth - tp(&PROBCUT_ROOT_THRESH)).max(0);
+        let probcut_fade_span = tp(&PROBCUT_ROOT_FADE_10X).max(10);
+        let probcut_fade_num = (probcut_fade_span - 10 * probcut_root_over).clamp(0, probcut_fade_span);
+        let probcut_min_depth_10x = tp(&PROBCUT_MIN_DEPTH_10X)
+            + (tp(&PROBCUT_ROOT_MIN_DEPTH_10X) * probcut_fade_num) / probcut_fade_span;
+        let probcut_min_depth = (probcut_min_depth_10x + 5) / 10;
+        if depth >= probcut_min_depth
+            && king_zone_pressure < tp10(&PROBCUT_KING_ZONE_MAX_10X)
+        {
+            let probcut_margin = (tp(&PROBCUT_MARGIN)
+                - (improving as i32) * tp(&PROBCUT_MARGIN_IMP))
+                .max(1);
+            let pb = beta + probcut_margin
+                + (tp(&PROBCUT_ROOT_MARGIN) * probcut_fade_num) / probcut_fade_span;
+            let tt_noshot = tt_has_search_bound(&tt_entry)
+                && tt_entry.depth >= depth - tp(&PROBCUT_TT_DEPTH_SLACK)
+                && (tt_entry.flag == TT_FLAG_UPPER || tt_entry.flag == TT_FLAG_EXACT)
+                && score_from_tt(tt_entry.score, ply, board.halfmove) < pb;
+            if tt_noshot { None } else { Some(pb) }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(probcut_beta) = probcut_beta_opt {
         let pc_tt_beta = if is_promotion(tt_move) {
             probcut_beta - 32
         } else {
@@ -6569,7 +6565,7 @@ fn negamax(
         let pc_tt_move = if tt_move_noisy
             && is_pseudo_legal(board, tt_move)
             && board.is_legal(tt_move, pinned, checkers)
-            && see_ge(board, tt_move, pc_tt_see_threshold)
+            && see_ge_cached(board, tt_move, pc_tt_see_threshold, &mut see_pins)
         {
             tt_move
         } else {
@@ -6587,7 +6583,7 @@ fn negamax(
                 probcut_beta
             };
             let candidate_see_threshold = (candidate_beta - static_eval).max(0);
-            if !see_ge(board, mv, candidate_see_threshold) { continue; }
+            if !see_ge_cached(board, mv, candidate_see_threshold, &mut see_pins) { continue; }
 
             let pc_moved_pt = board.piece_type_at(move_from(mv));
             // Colored mover, read before make_move — written to the cont-hist
@@ -6763,6 +6759,13 @@ fn negamax(
     let lmp_base = round10(phase_blend(phase_mat,
         LMP_BASE_10X.load(Ordering::Relaxed), LMP_BASE_END_10X.load(Ordering::Relaxed)));
     let see_quiet_mult = phase_blend(phase_mat, tp(&SEE_QUIET_MULT), tp(&SEE_QUIET_MULT_END));
+    let lmp_base_limit = if depth >= 1 {
+        (lmp_base + depth * depth) >> (!improving as i32)
+    } else {
+        0
+    };
+    let lmp_margin = tp(&LMP_MARGIN_THRESH)
+        + (tp(&LMP_ROOT_KNEE) - info.root_depth).max(0) * tp(&LMP_ROOT_COEF);
 
     // PV TT-move depth floor. At a PV node the TT move is searched first and
     // full-window, so its search IS the PV line. When that move comes from an
@@ -6793,7 +6796,7 @@ fn negamax(
             || is_decisive(score_from_tt(tt_entry.score, ply, board.halfmove)));
 
     loop {
-        let mv = picker.next(board);
+        let mv = picker.next_with_pins(board, &mut see_pins);
         if mv == NO_MOVE { break; }
 
         // Skip excluded move (singular extension verification search)
@@ -6839,113 +6842,75 @@ fn negamax(
             continue;
         }
 
-        // Late Move Pruning (reordered FIRST, SF Step-14 order): at shallow
-        // depths, skip late quiet moves by movecount BEFORE SEE/futility filter
-        // them. Running LMP last (the prior Coda order) meant its count check
-        // only saw SEE/futility survivors — a pre-filtered residual that made
-        // count-pruning riskier and kept LMP_BASE blunt. SF/Berserk/
-        // Obsidian all set skipQuiets before SEE/futility.
-        // Formula: (LMP_BASE + depth²) / (2 - improving); check carve at depth<4.
-        if ply > 0 && !in_check && depth >= 1 && depth <= tp10(&LMP_DEPTH_10X)
-            && !is_cap && !is_promo
-            && !is_loss(best_score)
-            && beta < MATE_IN_MAX_PLY  // forced-win guard: don't count-prune quiets while proving a win
-            && FEAT_LMP.load(Ordering::Relaxed)
-        {
-            let mut lmp_limit = (lmp_base + depth * depth) / (2 - improving as i32);
-            // Predictive margin dimension: a static eval already far below alpha
-            // is the best in-node signal that this will fail low, so spend fewer
-            // quiets on it. Guarded on static_eval being real (it is -INFINITY
-            // in check, though !in_check above already excludes that).
-            // Shallow searches want a larger margin here — see LMP_ROOT_KNEE.
-            let lmp_margin = tp(&LMP_MARGIN_THRESH)
-                + (tp(&LMP_ROOT_KNEE) - info.root_depth).max(0) * tp(&LMP_ROOT_COEF);
-            if static_eval > -INFINITY && alpha - static_eval >= lmp_margin {
-                lmp_limit = (lmp_limit * tp(&LMP_MARGIN_PCT) / 100).max(1);
-            }
-            // The gives_direct_check carve sits inside the movecount test — only
-            // pay the check-detection call when the count prune would actually
-            // fire (node-count identical).
-            if move_count > lmp_limit && (depth >= 4 || !board.gives_direct_check(mv)) {
-                trace_gate!(info, board.hash, ply, mv, "lmp", depth, move_count);
-                info.stats.lmp_prunes += 1;
-                skip_quiets = true;
-                picker.skip_remaining_quiets();
-                continue;
-            }
-        }
+        if ply > 0 && !in_check && !is_loss(best_score) {
+            if !is_cap && !is_promo {
+                if beta < MATE_IN_MAX_PLY {
+                    // Late Move Pruning (SF Step-14 order)
+                    if depth >= 1 && depth <= tp10(&LMP_DEPTH_10X)
+                        && FEAT_LMP.load(Ordering::Relaxed)
+                    {
+                        let mut lmp_limit = lmp_base_limit;
+                        if static_eval > -INFINITY && alpha - static_eval >= lmp_margin {
+                            lmp_limit = (lmp_limit * tp(&LMP_MARGIN_PCT) / 100).max(1);
+                        }
+                        if move_count > lmp_limit && (depth >= 4 || !board.gives_direct_check(mv)) {
+                            trace_gate!(info, board.hash, ply, mv, "lmp", depth, move_count);
+                            info.stats.lmp_prunes += 1;
+                            skip_quiets = true;
+                            picker.skip_remaining_quiets();
+                            continue;
+                        }
+                    }
 
-        // SEE capture pruning: at shallow depths, prune captures that lose
-        // material. SF-shaped margin: base depth*MULT plus a capture-history
-        // relaxation so historically-good captures (cutoff producers) survive a
-        // lower base. Prune if SEE < -margin.
-        if is_cap && ply > 0 && !in_check && depth <= tp10(&SEE_CAP_DEPTH_10X)
-            && mv != tt_move && !is_loss(best_score)
-            && FEAT_SEE_PRUNE.load(Ordering::Relaxed)
-        {
-            let cap_ch = crate::movepicker::capt_hist_score_static(board, &info.history, mv);
-            let cap_margin = (depth * tp(&SEE_CAP_MULT) + cap_ch * tp(&SEE_CAP_HIST) / 1024).max(0);
-            if !see_ge(board, mv, -cap_margin) {
-                trace_gate!(info, board.hash, ply, mv, "see_cap", depth, move_count);
-                continue;
-            }
-        }
+                    // Estimated LMR depth shared by Futility and SEE-quiet
+                    // (only computed for non-root, non-check, non-mate quiets).
+                    let lmr_d = if move_count > 1 && depth >= 2 {
+                        let r = lmr_reduction((depth as usize).min(63) as i32, (move_count as usize).min(63) as i32) / LMR_SCALE;
+                        if r > 0 { (depth - r).max(1) } else { depth }
+                    } else {
+                        depth
+                    };
 
-        // Estimated LMR depth for pre-MakeMove pruning (SEE quiet, futility).
-        // Computed once and shared — no depth ceiling; at high depths lmr_d
-        // collapses to 1, so thresholds naturally become permissive.
-        let lmr_d = if move_count > 1 && depth >= 2 {
-            // Table is centi-ply; gates want integer plies (floor = old value).
-            let r = lmr_reduction((depth as usize).min(63) as i32, (move_count as usize).min(63) as i32) / LMR_SCALE;
-            if r > 0 { (depth - r).max(1) } else { depth }
-        } else {
-            depth
-        };
+                    // Futility pruning (above SEE-quiet so cheap static prune
+                    // fires before see_ge).
+                    if static_eval > -INFINITY
+                        && FEAT_FUTILITY.load(Ordering::Relaxed)
+                        && lmr_d <= tp(&FUT_LMR_DEPTH)
+                    {
+                        let main_hist = info.history.main_score(from, to, enemy_attacks);
+                        let hist_adj = main_hist / 128;
+                        let threats_adj = any_threat_count * tp(&FUT_THREATS_MARGIN);
+                        let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d * tp(&FUT_PER_DEPTH));
+                        let futility_value = static_eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH) + hist_adj + threats_adj - mc_adj;
+                        if futility_value <= alpha && main_hist < tp(&FUT_HIST_EXEMPT) && !board.gives_direct_check(mv) {
+                            trace_gate!(info, board.hash, ply, mv, "futility", depth, move_count);
+                            info.stats.futility_prunes += 1;
+                            continue;
+                        }
+                    }
 
-        // Futility pruning. Deliberately ABOVE SEE-quiet so the cheap static
-        // prune fires first and SEE-quiet only runs see_ge on the survivors;
-        // 5/6 reference engines order it this way.
-        // Skip quiet moves when static eval + margin is below alpha. Uses shared
-        // lmr_d for both gate and margin.
-        if ply > 0 && static_eval > -INFINITY && !in_check
-            && !is_cap && !is_promo
-            && !is_loss(best_score)
-            && beta < MATE_IN_MAX_PLY  // forced-win guard: don't futility-prune quiets while proving a win
-            && FEAT_FUTILITY.load(Ordering::Relaxed)
-            && lmr_d <= tp(&FUT_LMR_DEPTH)
-        {
-            let main_hist = info.history.main_score(from, to, enemy_attacks);
-            let hist_adj = main_hist / 128;
-            let threats_adj = any_threat_count * tp(&FUT_THREATS_MARGIN);
-            let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d * tp(&FUT_PER_DEPTH));
-            let futility_value = static_eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH) + hist_adj + threats_adj - mc_adj;
-            // Direct-check carve-out + strong-history exemption: a move that
-            // gives check, or one our own history rates highly, is not futile.
-            if futility_value <= alpha && main_hist < tp(&FUT_HIST_EXEMPT) && !board.gives_direct_check(mv) {
-                trace_gate!(info, board.hash, ply, mv, "futility", depth, move_count);
-                info.stats.futility_prunes += 1;
-                // Unlike LMP, futility is move-specific: main history and the
-                // reduced depth can differ across the ordered quiet tail. Let
-                // later quiets face their own predicate instead of assuming
-                // this first failure proves that every remaining move fails.
-                continue;
-            }
-        }
-
-        // SEE quiet pruning: prune quiet moves landing on attacked squares.
-        // Use lmrDepth² scaling (matching Stockfish/Berserk/Obsidian).
-        if ply > 0 && !in_check
-            && !is_cap && !is_promo
-            && mv != tt_move
-            && !is_loss(best_score)
-            && beta < MATE_IN_MAX_PLY  // forced-win guard: don't SEE-prune quiets while proving a win
-            && FEAT_SEE_PRUNE.load(Ordering::Relaxed)
-        {
-            let see_quiet_threshold = -see_quiet_mult * lmr_d * lmr_d;
-            if !see_ge(board, mv, see_quiet_threshold) {
-                trace_gate!(info, board.hash, ply, mv, "see_quiet", depth, move_count);
-                info.stats.see_prunes += 1;
-                continue;
+                    // SEE quiet pruning
+                    if mv != tt_move && FEAT_SEE_PRUNE.load(Ordering::Relaxed) {
+                        let see_quiet_threshold = -see_quiet_mult * lmr_d * lmr_d;
+                        if !see_ge_cached(board, mv, see_quiet_threshold, &mut see_pins) {
+                            trace_gate!(info, board.hash, ply, mv, "see_quiet", depth, move_count);
+                            info.stats.see_prunes += 1;
+                            continue;
+                        }
+                    }
+                }
+            } else if is_cap
+                && depth <= tp10(&SEE_CAP_DEPTH_10X)
+                && mv != tt_move
+                && FEAT_SEE_PRUNE.load(Ordering::Relaxed)
+            {
+                // SEE capture pruning
+                let cap_ch = crate::movepicker::capt_hist_score_static(board, &info.history, mv);
+                let cap_margin = (depth * tp(&SEE_CAP_MULT) + cap_ch * tp(&SEE_CAP_HIST) / 1024).max(0);
+                if !see_ge_cached(board, mv, -cap_margin, &mut see_pins) {
+                    trace_gate!(info, board.hash, ply, mv, "see_cap", depth, move_count);
+                    continue;
+                }
             }
         }
 
@@ -7128,7 +7093,7 @@ let singular_beta = tt_score_local - depth;
                 + see_value(captured_pt) * tp(&SEE_MATERIAL_SCALE) / 100 * tp(&BNFP_VICTIM_PCT) / 100
                 + crate::movepicker::capt_hist_score_static(board, &info.history, mv) / tp(&BNFP_CAPT_HIST_DIV).max(1)
                 <= alpha
-            && !see_ge(board, mv, 0)
+            && !see_ge_cached(board, mv, 0, &mut see_pins)
             && !board.gives_direct_check(mv)
         {
             trace_gate!(info, board.hash, ply, mv, "bad_noisy", depth, move_count);
@@ -7755,21 +7720,16 @@ let singular_beta = tt_score_local - depth;
                         // numFailHighs multiplicative scaling (Starzix pattern)
                         // — more cascades = stronger cutoff confidence.
                         let raw_bonus = history_bonus(bonus_depth);
-                        let scale_factor = num_fail_highs.min(tp10(&NFH_CAP_10X));
-                        // Fixed-point divisor (stored × 10).
-                        let mut bonus = raw_bonus + raw_bonus * scale_factor * 10 / NFH_DIV_10X.load(Ordering::Relaxed).max(1);
-                        // At non-PV nodes, amplify the cutoff move's bonus by the
-                        // number of moves searched before it cut off (more
-                        // competition survived = stronger signal). Best-move bonus
-                        // only — the malus is left unscaled.
+                        let mut bonus = if num_fail_highs > 0 {
+                            let scale_factor = num_fail_highs.min(tp10(&NFH_CAP_10X));
+                            raw_bonus + raw_bonus * scale_factor * 10 / NFH_DIV_10X.load(Ordering::Relaxed).max(1)
+                        } else {
+                            raw_bonus
+                        };
                         if !is_pv {
                             let siblings = (quiets_count + n_captures_tried) as i32;
                             bonus += bonus * siblings / tp(&HIST_SIBLING_DIV);
                         }
-                        // Malus magnitude: separate constants, same scaling chain
-                        // (identical to bonus at default tunables → bench-identical).
-                        let raw_malus = history_malus(bonus_depth);
-                        let malus = raw_malus + raw_malus * scale_factor * 10 / NFH_DIV_10X.load(Ordering::Relaxed).max(1);
 
                         // Update main history
                         History::update_history(
@@ -7777,17 +7737,11 @@ let singular_beta = tt_score_local - depth;
                             bonus,
                         );
 
-                        // Update continuation history at plies 1, 2, 4, 6
-                        // Ply-1 at full bonus, plies 2/4/6 at half bonus (Obsidian pattern)
-                        if moved_piece != NO_PIECE {
-                            let gp_mv = go_piece(moved_piece);
-                            let main_score_v = info.history.main_score(from, to, enemy_attacks);
-                            update_cont_history_shared(info, ply_u, gp_mv, to as usize, main_score_v, bonus);
-                        }
-
-                        // Update pawn history
+                        // Update continuation and pawn history
                         if moved_piece != NO_PIECE {
                             let gp = go_piece(moved_piece);
+                            let main_score_v = info.history.main_score(from, to, enemy_attacks);
+                            update_cont_history_shared(info, ply_u, gp, to as usize, main_score_v, bonus);
                             let v = info.pawn_hist[ph_idx][gp][to as usize] as i32;
                             let clamped = bonus.clamp(-16384, 16384);
                             let new_v = v + clamped - v * clamped.abs() / 16384;
@@ -7795,53 +7749,45 @@ let singular_beta = tt_score_local - depth;
                         }
 
                         // Penalize all quiet moves tried before the cutoff move
-                        for i in 0..quiets_count.saturating_sub(1) {
-                            let q = quiets_tried[i];
-                            let qf = move_from(q);
-                            let qt = move_to(q);
-                            History::update_history(
-                                info.history.main_entry(qf, qt, enemy_attacks),
-                                -malus,
-                            );
-
-                            // Penalize continuation history at plies 1, 2, 4, 6.
-                            // T6: base uses qf,qt move's main_score (the move being malused).
-                            {
+                        if quiets_count > 1 {
+                            let raw_malus = history_malus(bonus_depth);
+                            let malus = if num_fail_highs > 0 {
+                                let scale_factor = num_fail_highs.min(tp10(&NFH_CAP_10X));
+                                raw_malus + raw_malus * scale_factor * 10 / NFH_DIV_10X.load(Ordering::Relaxed).max(1)
+                            } else {
+                                raw_malus
+                            };
+                            let clamped_neg_malus = (-malus).clamp(-16384, 16384);
+                            let abs_neg_malus = clamped_neg_malus.abs();
+                            for i in 0..(quiets_count - 1) {
+                                let q = quiets_tried[i];
+                                let qf = move_from(q);
+                                let qt = move_to(q);
+                                History::update_history(
+                                    info.history.main_entry(qf, qt, enemy_attacks),
+                                    -malus,
+                                );
                                 let q_piece = board.piece_at(qf);
                                 if q_piece != NO_PIECE {
                                     let gp_q = go_piece(q_piece);
                                     let q_main_score = info.history.main_score(qf, qt, enemy_attacks);
                                     update_cont_history_shared(info, ply_u, gp_q, qt as usize, q_main_score, -malus);
-                                }
-                            }
-
-                            // Penalize pawn history
-                            {
-                                let q_piece = board.piece_at(qf);
-                                if q_piece != NO_PIECE {
-                                    let gp = go_piece(q_piece);
-                                    let v = info.pawn_hist[ph_idx][gp][qt as usize] as i32;
-                                    let clamped = (-malus).clamp(-16384, 16384);
-                                    let new_v = v + clamped - v * clamped.abs() / 16384;
-                                    info.pawn_hist[ph_idx][gp][qt as usize] = new_v.clamp(-32000, 32000) as i16;
+                                    let v = info.pawn_hist[ph_idx][gp_q][qt as usize] as i32;
+                                    let new_v = v + clamped_neg_malus - v * abs_neg_malus / 16384;
+                                    info.pawn_hist[ph_idx][gp_q][qt as usize] = new_v.clamp(-32000, 32000) as i16;
                                 }
                             }
                         }
 
                     } else {
                         // Capture caused beta cutoff: bonus the cutoff capture.
-                        // No depth boost here, unlike the quiet site above.
-                        let cap_bonus_depth = depth;
-                        // numFailHighs multiplicative scaling, as at the quiet
-                        // site: more cascades = stronger cutoff confidence.
-                        let raw_cap_bonus = capture_history_bonus(cap_bonus_depth);
-                        let scale_factor = num_fail_highs.min(tp10(&NFH_CAP_10X));
-                        // Fixed-point divisor (stored × 10).
-                        let cap_bonus = raw_cap_bonus + raw_cap_bonus * scale_factor * 10 / NFH_DIV_10X.load(Ordering::Relaxed).max(1);
-                        // captured_pt == NO_PIECE_TYPE here means a non-capture
-                        // promotion (the only non-capture route into this branch):
-                        // train slot 0 ("empty") — the slot capt_hist_score_static
-                        // reads when ordering non-capture promos.
+                        let raw_cap_bonus = capture_history_bonus(depth);
+                        let cap_bonus = if num_fail_highs > 0 {
+                            let scale_factor = num_fail_highs.min(tp10(&NFH_CAP_10X));
+                            raw_cap_bonus + raw_cap_bonus * scale_factor * 10 / NFH_DIV_10X.load(Ordering::Relaxed).max(1)
+                        } else {
+                            raw_cap_bonus
+                        };
                         if moved_piece != NO_PIECE {
                             let cpt = if flags == FLAG_EN_PASSANT {
                                 captured_type(PAWN)
@@ -7859,22 +7805,15 @@ let singular_beta = tt_score_local - depth;
 
 
                     // Unconditionally penalize all tried captures that didn't cause cutoff
-                    // (matching Stockfish/Obsidian — captures that fail should be
-                    // penalized regardless of whether the best move was quiet or tactical)
-                    {
-                        // numFailHighs multiplicative scaling — mirrors the
-                        // capture-BONUS path exactly so the failed captures'
-                        // penalty tracks the cutoff capture's bonus. Omitting it
-                        // here (the easy mistake: this is the least obvious of
-                        // the beta-cutoff history updates) slowly inflates
-                        // capture-history magnitude relative to the scaled
-                        // bonuses and to quiets.
+                    let cap_count = if is_cap || is_promo { n_captures_tried.saturating_sub(1) } else { n_captures_tried };
+                    if cap_count > 0 {
                         let raw_cap_malus = capture_history_malus(depth);
-                        let scale_factor = num_fail_highs.min(tp10(&NFH_CAP_10X));
-                        let cap_malus = raw_cap_malus + raw_cap_malus * scale_factor * 10 / NFH_DIV_10X.load(Ordering::Relaxed).max(1);
-                        // is_promo joins is_cap: a promo cutoff move is the
-                        // last captures_tried entry and must not malus itself.
-                        let cap_count = if is_cap || is_promo { n_captures_tried.saturating_sub(1) } else { n_captures_tried };
+                        let cap_malus = if num_fail_highs > 0 {
+                            let scale_factor = num_fail_highs.min(tp10(&NFH_CAP_10X));
+                            raw_cap_malus + raw_cap_malus * scale_factor * 10 / NFH_DIV_10X.load(Ordering::Relaxed).max(1)
+                        } else {
+                            raw_cap_malus
+                        };
                         for i in 0..cap_count {
                             let (cp, ct, cv) = captures_tried[i];
                             History::update_cont_history(
@@ -8093,15 +8032,18 @@ let singular_beta = tt_score_local - depth;
 /// already high while the others are not keeps learning instead of saturating on
 /// its own. The bonus is uniform across the offsets, not tapered.
 fn update_cont_history_shared(info: &SearchInfo, ply_u: usize, piece: usize, to: usize, main_score: i32, bonus: i32) {
-    let mut cells: [(usize, usize, i32); 4] = [(0, 0, 0); 4];
+    let mut refs: [Option<(&std::sync::atomic::AtomicI16, i32)>; 4] = [None; 4];
     let mut n_cells = 0usize;
+    let mut sum = 0i32;
     for off in [1usize, 2, 4, 6] {
         if ply_u >= off {
             let prior = &info.ply_state[ply_u - off];
             let (prior_piece, prior_to) = (prior.moved_piece as usize, prior.moved_to as usize);
             if prior_piece < crate::movepicker::CONT_PLANES && prior_to < 64 {
-                let cur_cont = info.cont.t[prior_piece][prior_to][piece][to].load(Ordering::Relaxed) as i32;
-                cells[n_cells] = (prior_piece, prior_to, cur_cont);
+                let entry = &info.cont.t[prior_piece][prior_to][piece][to];
+                let cur_cont = entry.load(Ordering::Relaxed) as i32;
+                refs[n_cells] = Some((entry, cur_cont));
+                sum += cur_cont;
                 n_cells += 1;
             }
         }
@@ -8109,10 +8051,19 @@ fn update_cont_history_shared(info: &SearchInfo, ply_u: usize, piece: usize, to:
     if n_cells == 0 {
         return;
     }
-    let mean = cells[..n_cells].iter().map(|c| c.2).sum::<i32>() / n_cells as i32;
+    let mean = match n_cells {
+        4 => sum / 4,
+        3 => sum / 3,
+        2 => sum / 2,
+        _ => sum,
+    };
     let base = mean + main_score / 2;
-    for &(prior_piece, prior_to, cur_cont) in &cells[..n_cells] {
-        History::update_cont_history_with_base(&info.cont.t[prior_piece][prior_to][piece][to], cur_cont, base, bonus);
+    let clamped = bonus.clamp(-16384, 16384);
+    let delta = clamped - base * clamped.abs() / 16384;
+    for cell in &refs[..n_cells] {
+        if let Some((entry, cur_cont)) = *cell {
+            entry.store((cur_cont + delta).clamp(-32000, 32000) as i16, Ordering::Relaxed);
+        }
     }
 }
 
@@ -8565,7 +8516,8 @@ fn quiescence_captures(
     qs_pv_node: bool,
     qs_pv_ply: usize,
 ) -> i32 {
-    let qs_pinned = board.pinned();
+    let (qs_pinned, qs_pinners) = board.pinned_and_pinners();
+    let mut see_pins = SeePins::with_side(board.side_to_move, qs_pinned, qs_pinners);
     let mut picker = crate::movepicker::QsCapturePicker::new(tt_move, &info.history, qs_checkers, qs_pinned);
     let mut best_move = NO_MOVE;
     let mut qs_move_count = 0i32;
@@ -8602,7 +8554,7 @@ fn quiescence_captures(
             }
         }
 
-        if !see_ge(board, mv, tp(&QS_SEE_THRESHOLD)) {
+        if !see_ge_cached(board, mv, tp(&QS_SEE_THRESHOLD), &mut see_pins) {
             continue;
         }
 
