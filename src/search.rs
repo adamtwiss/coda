@@ -7471,7 +7471,13 @@ let singular_beta = tt_score_local - depth;
                 let m = (move_count as usize).min(63);
                 reduction = lmr_cap_reduction(d as i32, m as i32); // CENTI-PLY
 
-                if reduction >= LMR_SCALE {
+                // Apply the capture-LMR modifier battery whenever the table
+                // entry is populated (depth >= 3, move_count >= 3) instead of
+                // requiring base >= 1 ply: unlike quiet LMR, LMR_TABLE_CAP has
+                // no additive base, so gating on `>= LMR_SCALE` skipped
+                // capt_hist/victim/tt_alpha/cutoff_count modifiers for most
+                // (d=3..10, m=3..4) captures.
+                if reduction > 0 {
                     // Continuous capture history adjustment: `capt_hist /
                     // LMR_HIST_DIV_CAP`, mirroring quiet-LMR's `hist_score /
                     // LMR_HIST_DIV` (a common cross-engine shape). Must NOT be a step
