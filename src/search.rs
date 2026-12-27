@@ -2760,6 +2760,20 @@ pub fn build_dirty_piece(
 /// `moved_piece_stack`/`moved_to_stack` (go_piece 1-12) so the ply-2/ply-4
 /// pieces are read correctly — `board.piece_at` on an old destination would be
 /// disturbed by later moves. `ply` must be <= MAX_PLY (callers clamp).
+/// Map `ply - 4` continuation-correction lookups into the otherwise-unused
+/// same-color quadrants of `CorrTables::cont` (`0..6` <-> `6..12`). Since
+/// `ply - 1` always has color `!stm` while both `ply - 2` and `ply - 4` have
+/// color `stm`, flipping the color half for `off == 4` de-aliases 2-ply and
+/// 4-ply context at zero memory or compute cost.
+#[inline(always)]
+fn cont_corr_slot(pp: usize, off: usize) -> usize {
+    if off == 4 {
+        if pp < 6 { pp + 6 } else { pp - 6 }
+    } else {
+        pp
+    }
+}
+
 #[inline]
 fn cont_corr_value(info: &SearchInfo, ply: usize) -> i64 {
     if ply < 2 { return 0; }
@@ -2774,7 +2788,8 @@ fn cont_corr_value(info: &SearchInfo, ply: usize) -> i64 {
             let pp = prev.moved_piece as usize;
             let pt = prev.moved_to as usize;
             if pp < crate::movepicker::CONT_PLANES && pt < 64 {
-                sum += info.corr.cont[pp][pt][cur_p][cur_t].load(Ordering::Relaxed) as i64;
+                let pp_slot = cont_corr_slot(pp, off);
+                sum += info.corr.cont[pp_slot][pt][cur_p][cur_t].load(Ordering::Relaxed) as i64;
             }
         }
     }
@@ -2817,7 +2832,8 @@ fn prefetch_corr_rows(info: &SearchInfo, board: &Board, ply: usize) {
                             let pp = prev.moved_piece as usize;
                             let pt = prev.moved_to as usize;
                             if pp < crate::movepicker::CONT_PLANES && pt < 64 {
-                                _mm_prefetch(&info.corr.cont[pp][pt][cur_p][cur_t] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
+                                let pp_slot = cont_corr_slot(pp, off);
+                                _mm_prefetch(&info.corr.cont[pp_slot][pt][cur_p][cur_t] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
                             }
                         }
                     }
@@ -2976,7 +2992,8 @@ fn update_correction_history(info: &mut SearchInfo, board: &Board, search_score:
                     let pp = prev.moved_piece as usize;
                     let pt = prev.moved_to as usize;
                     if pp < crate::movepicker::CONT_PLANES && pt < 64 {
-                        update_corr_entry(&info.corr.cont[pp][pt][cur_p][cur_t], scaled_err, cap_div);
+                        let pp_slot = cont_corr_slot(pp, off);
+                        update_corr_entry(&info.corr.cont[pp_slot][pt][cur_p][cur_t], scaled_err, cap_div);
                     }
                 }
             }
