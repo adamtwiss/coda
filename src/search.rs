@@ -4070,11 +4070,14 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
                     info.tm_asp_fail_low = info.tm_asp_fail_low.saturating_add(1);
                     beta = (3 * alpha + 5 * beta) / 8;
                     alpha = (result - delta).max(-INFINITY);
+                    asp_depth = depth;
                 } else if result >= beta {
                     info.tm_asp_fail_high = info.tm_asp_fail_high.saturating_add(1);
                     alpha = (5 * alpha + 3 * beta) / 8;
                     beta = (result + delta).min(INFINITY);
-                    asp_depth = (asp_depth - 1).max(1);
+                    if !is_decisive(result) {
+                        asp_depth = (asp_depth - 1).max((depth - 3).max(1));
+                    }
                 } else {
                     asp_result = result;
                     break;
@@ -4718,14 +4721,18 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
                     // Fail low: contract beta aggressively toward alpha, widen alpha
                     beta = (3 * alpha + 5 * beta) / 8;
                     alpha = (result - delta).max(-INFINITY);
+                    asp_depth = depth;
                 } else if result >= beta {
                     info.tm_asp_fail_high = info.tm_asp_fail_high.saturating_add(1);
                     info.stats.ts_asp_fail_high += 1;
                     // Fail high: contract alpha toward beta, widen beta
                     alpha = (5 * alpha + 3 * beta) / 8;
                     beta = (result + delta).min(INFINITY);
-                    // Reduce depth for re-search (Alexandria/Midnight/Seer pattern)
-                    asp_depth = (asp_depth - 1).max(1);
+                    // Reduce depth on non-decisive fail-highs with a bounded
+                    // floor so multi-fail-high chains do not collapse depth.
+                    if !is_decisive(result) {
+                        asp_depth = (asp_depth - 1).max((depth - 3).max(1));
+                    }
                 } else {
                     // Window resolved — any earlier fail-low this iteration
                     // has been re-searched to a settled score; re-arm the
