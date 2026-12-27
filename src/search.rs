@@ -1624,6 +1624,11 @@ pub struct SearchInfo {
     /// downward multiplier in the TM scale; this is the position-intrinsic signal
     /// Coda was missing (every other signal is search-progress-derived).
     tm_forced_state: ForcedState,
+    /// Bitmask of forced-move tiers already probed this search:
+    /// bit 0 = strong tier (depth >= 8), bit 1 = weak tier (depth >= 12).
+    /// Prevents re-running identical excluded-move probes on every iteration
+    /// when a position is not forced.
+    tm_forced_checked: u8,
     tm_has_data: bool,
     /// Best score of the PREVIOUS `go` (our-side-to-move, so consecutive
     /// searches are sign-comparable). Persists across `go` commands and is
@@ -1901,6 +1906,7 @@ impl SearchInfo {
             root_prev_best: NO_MOVE,
             tm_best_move_changes: 0,
             tm_forced_state: ForcedState::None,
+            tm_forced_checked: 0,
             tm_prev_score: 0,
             tm_best_stable: 0,
             tm_asp_fail_low: 0,
@@ -3980,6 +3986,7 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
     info.tm_asp_fail_low = 0;
     info.tm_asp_fail_high = 0;
     info.tm_forced_state = ForcedState::None;
+    info.tm_forced_checked = 0;
     for v in info.root_move_nodes.iter_mut() { *v = 0; }
 
     // Mirror search()'s threat setup — helpers must evaluate consistently
@@ -4384,6 +4391,7 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
     info.tm_asp_fail_low = 0;
     info.tm_asp_fail_high = 0;
     info.tm_forced_state = ForcedState::None;
+    info.tm_forced_checked = 0;
     info.tm_has_data = false;
     info.tm_dbg = TmDbg::default(); // else a factor-block-less move logs stale factors
     // Reset per-root-move node counts
@@ -5147,8 +5155,10 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
         // configuration the no-inc gate was added for.
         let floor_dominates = info.soft_floor * 3 >= info.soft_limit;
         let no_inc = info.tm_no_inc;
+        let forced_tier_bit: u8 = if depth >= 12 { 2 } else { 1 };
         if info.tm_forced_state == ForcedState::None
             && depth >= 8
+            && (info.tm_forced_checked & forced_tier_bit) == 0
             && best_move != NO_MOVE
             && info.soft_limit > 0
             && !floor_dominates
@@ -5179,12 +5189,15 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
             info.pv_len[0] = saved_pv_len;
             for i in 0..saved_pv_len { info.pv_table[0][i] = saved_pv[i]; }
 
-            if !info.stop.load(Ordering::Relaxed) && value < r_beta {
-                info.tm_forced_state = if depth >= 12 {
-                    ForcedState::Weak
-                } else {
-                    ForcedState::Strong
-                };
+            if !info.stop.load(Ordering::Relaxed) {
+                info.tm_forced_checked |= forced_tier_bit;
+                if value < r_beta {
+                    info.tm_forced_state = if depth >= 12 {
+                        ForcedState::Weak
+                    } else {
+                        ForcedState::Strong
+                    };
+                }
             }
         }
 
@@ -7680,8 +7693,9 @@ let singular_beta = tt_score_local - depth;
         if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
         if info.threat_stack.active { info.threat_stack.pop(); }
 
-        // Accumulate nodes for this root move
-        if ply == 0 {
+        // Accumulate nodes for this root move (skip excluded-move probes so
+        // forced-move verification does not skew root ordering or node-share TM).
+        if ply == 0 && info.ply_state[0].excluded_move == NO_MOVE {
             let idx = root_move_index(mv);
             info.root_move_nodes[idx] += info.nodes - nodes_before;
         }
