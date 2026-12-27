@@ -71,6 +71,8 @@ pub struct History {
     /// captured_type uses 0-6 scheme (0=empty, 1=pawn, ..., 6=king).
     /// int16 values (i32 causes different gravity behavior).
     pub capture: [[[i16; 7]; 64]; CONT_PLANES],
+    /// Running mean of the static-eval change over all quiets, in 1/1024 cp.
+    pub eval_gain_mean: i32,
 }
 
 /// All-zero stand-ins for a continuation plane / pawn-history row that does
@@ -119,6 +121,7 @@ impl History {
     pub fn clear(&mut self) {
         self.main = [[[[0; 64]; 64]; 2]; 2];
         self.capture = [[[0i16; 7]; 64]; CONT_PLANES];
+        self.eval_gain_mean = 0;
     }
 
     /// Copy all table contents from `src`. Used to seed Lazy SMP
@@ -129,6 +132,18 @@ impl History {
     pub fn copy_from(&mut self, src: &History) {
         self.main = src.main;
         self.capture = src.capture;
+        self.eval_gain_mean = src.eval_gain_mean;
+    }
+
+    /// How much better than the average quiet (in cp) a move did that changed
+    /// its mover's static eval by `gain`, updating the average. Measuring from
+    /// the mean cancels the net's tempo bias; the clamp keeps one tactical
+    /// swing from dominating it.
+    #[inline]
+    pub fn eval_gain_deviation(&mut self, gain: i32) -> i32 {
+        let deviation = gain.clamp(-400, 400) - (self.eval_gain_mean >> 10);
+        self.eval_gain_mean += deviation;
+        deviation
     }
 
     /// Age all history tables by multiplying by factor/divisor (e.g. 4/5 = 0.80).

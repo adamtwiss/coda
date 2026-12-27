@@ -188,6 +188,11 @@ tunables!(
     // SPSA-tunable -- so SPSA has been optimising a formula with one frozen
     // input. Exposing it costs nothing and is behaviour-identical at 12000.
     (FUT_HIST_EXEMPT, 12072, 2000, 16384, 900.0, true),
+    // Main-history units per cp of quiet-futility margin.
+    (FUT_HIST_DIV, 128, 16, 512, 16.0, false),
+    // History units per cp of static-eval change that a quiet move teaches main
+    // and pawn history. 0 disables it.
+    (HIST_EVAL_MULT, 4, 0, 32, 1.5, false),
     // Non-core: near-inert in warm-TT games (dead-knob audit 2026-09-24).
     // One SPSA step either way changes under 0.04% of futility prunes, so
     // in core SPSA it would only add gradient noise. Kept at its value.
@@ -1240,6 +1245,9 @@ pub struct PlyState {
     pub moved_piece: u8, // Piece 0..11, NO_PIECE (12) = none/null
     pub moved_to: u8,
     pub tt_pv: bool,
+    /// Enemy attacks at this node, so the child can address the main-history
+    /// entry of the move that led to it.
+    pub enemy_attacks: Bitboard,
 }
 
 const _: () = assert!(std::mem::size_of::<PlyState>() == 64);
@@ -1257,6 +1265,7 @@ impl PlyState {
         moved_piece: NO_PIECE,
         moved_to: 0,
         tt_pv: false,
+        enemy_attacks: 0,
     };
 }
 
@@ -2313,6 +2322,7 @@ impl SearchInfo {
     pub fn dirty_persistent_histories_for_test(&mut self) {
         self.history.main[1][0][2][3] = 123;
         self.history.capture[1][4][2] = -45;
+        self.history.eval_gain_mean = -66;
         self.cont.t[1][4][2][5].store(67, Ordering::Relaxed);
         self.pawn_hist[3][1][7] = 89;
         self.corr.pawn[WHITE as usize][5].store(101, Ordering::Relaxed);
@@ -2339,6 +2349,7 @@ impl SearchInfo {
                 }
             }
         }
+        assert_eq!(self.history.eval_gain_mean, 0, "eval gain mean was not cleared");
         self.cont.assert_clear_for_test();
         for a in self.pawn_hist.iter() {
             for b in a.iter() {
@@ -6143,6 +6154,29 @@ fn negamax(
         if ply_u < MAX_PLY {
             info.ply_state[ply_u].static_eval = static_eval;
         }
+        // Teach main and pawn history what the quiet move that led here did to
+        // its mover's static eval, relative to the average quiet. Cutoffs alone
+        // rate few of the moves at the bad end of the tables, which leaves that
+        // end flat. Skipped on a singular verification search, which revisits a
+        // node already counted.
+        let eval_mult = tp(&HIST_EVAL_MULT);
+        if eval_mult != 0 && ply_u >= 1 && ply_u < MAX_PLY
+            && info.ply_state[ply_u].excluded_move == NO_MOVE
+            && info.ply_state[ply_u - 1].static_eval > -INFINITY
+        {
+            if let Some(undo) = board.undo_stack.last() {
+                if undo.mv != NO_MOVE && undo.captured == NO_PIECE_TYPE && move_flags(undo.mv) == FLAG_NONE {
+                    let (from, to) = (move_from(undo.mv), move_to(undo.mv));
+                    let gain = -static_eval - info.ply_state[ply_u - 1].static_eval;
+                    let bonus = info.history.eval_gain_deviation(gain) * eval_mult;
+                    let parent_threats = info.ply_state[ply_u - 1].enemy_attacks;
+                    let parent_ph_idx = (undo.pawn_hash as usize) & (PAWN_HIST_SIZE - 1);
+                    let gp = go_piece(board.piece_at(to));
+                    History::update_history(info.history.main_entry(from, to, parent_threats), bonus);
+                    History::update_history(&mut info.pawn_hist[parent_ph_idx][gp][to as usize], bonus);
+                }
+            }
+        }
         if ply >= 2 && ply_u >= 2 {
             let prev2 = info.ply_state[ply_u - 2].static_eval;
             if prev2 > -INFINITY + 1 {
@@ -6384,6 +6418,7 @@ fn negamax(
     // Full enemy attack map, deferred past TB, cuckoo, TT, Razoring, and RFP
     // cutoffs. Reuses `enemy_pawn_attacks` computed above.
     let enemy_attacks: u64 = board.attacks_by_color_with_pawns(them_color, enemy_pawn_attacks);
+    info.ply_state[ply_u].enemy_attacks = enemy_attacks;
     let threat_count = popcount(enemy_pawn_attacks & stm_non_pawn) as i32;
     let any_threat_count = popcount(enemy_attacks & stm_non_pawn) as i32;
     let our_king_sq = board.king_sq(us);
@@ -6915,7 +6950,7 @@ fn negamax(
             && lmr_d <= tp(&FUT_LMR_DEPTH)
         {
             let main_hist = info.history.main_score(from, to, enemy_attacks);
-            let hist_adj = main_hist / 128;
+            let hist_adj = main_hist / tp(&FUT_HIST_DIV);
             let threats_adj = any_threat_count * tp(&FUT_THREATS_MARGIN);
             let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d * tp(&FUT_PER_DEPTH));
             let futility_value = static_eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH) + hist_adj + threats_adj - mc_adj;
