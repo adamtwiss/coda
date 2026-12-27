@@ -7945,7 +7945,10 @@ let singular_beta = tt_score_local - depth;
 
         // Remember this thread's own root result (the move a T=1 search would
         // find in its root TT entry) for root ordering on the next search.
-        if ply == 0 && best_move != NO_MOVE && info.ply_state[0].excluded_move == NO_MOVE {
+        // Guard on best_score > alpha_orig so a root aspiration fail-low cannot
+        // let an LMR-reduced late move's shallower upper bound overwrite the
+        // proven PV move in slot #1 for the widened re-search.
+        if ply == 0 && best_move != NO_MOVE && best_score > alpha_orig && info.ply_state[0].excluded_move == NO_MOVE {
             info.root_prev_best = best_move;
         }
 
