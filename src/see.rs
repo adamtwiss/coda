@@ -11,9 +11,53 @@ use crate::board::Board;
 use crate::eval::see_value;
 use crate::types::*;
 
+/// Node-scoped cache of `(pinned, pinners)` per side for `see_ge_cached`.
+/// `pinners[c] == u64::MAX` is the uninitialized sentinel (exact: a king square
+/// can never be a pinner, so `pinners` can never have all 64 bits set).
+#[derive(Clone, Copy)]
+pub struct SeePins {
+    pinned: [Bitboard; 2],
+    pinners: [Bitboard; 2],
+}
+
+impl SeePins {
+    #[inline(always)]
+    pub fn empty() -> Self {
+        Self { pinned: [0, 0], pinners: [u64::MAX, u64::MAX] }
+    }
+
+    #[inline(always)]
+    pub fn with_side(side: Color, pinned: Bitboard, pinners: Bitboard) -> Self {
+        let mut s = Self::empty();
+        s.pinned[side as usize] = pinned;
+        s.pinners[side as usize] = pinners;
+        s
+    }
+
+    #[inline(always)]
+    pub fn get_or_compute(&mut self, board: &Board, side: Color) -> (Bitboard, Bitboard) {
+        let idx = side as usize;
+        if self.pinners[idx] == u64::MAX {
+            let (pinned, pinners) = board.pinned_and_pinners_for(side);
+            self.pinned[idx] = pinned;
+            self.pinners[idx] = pinners;
+        }
+        (self.pinned[idx], self.pinners[idx])
+    }
+}
+
 /// Returns true if the SEE of the move is >= threshold.
 #[inline]
 pub fn see_ge(board: &Board, mv: Move, threshold: i32) -> bool {
+    let mut pins = SeePins::empty();
+    see_ge_cached(board, mv, threshold, &mut pins)
+}
+
+/// Node-cached `see_ge`: reuses `(pinned, pinners)` across all SEE calls on the
+/// same board position (ProbCut, MovePicker capture/quiet-check scoring,
+/// SEE-cap, SEE-quiet, bad-noisy, and QS captures).
+#[inline]
+pub fn see_ge_cached(board: &Board, mv: Move, threshold: i32, pins: &mut SeePins) -> bool {
     let from = move_from(mv) as u32;
     let to = move_to(mv) as u32;
     let flags = move_flags(mv);
@@ -76,51 +120,12 @@ pub fn see_ge(board: &Board, mv: Move, threshold: i32) -> bool {
     // Remove the initial attacker
     attackers &= occ;
 
-    // Pinned piece masks for each side (same approach as SF/Obsidian).
-    // A pinned piece cannot move off the pin ray, so it usually cannot legally
-    // recapture on `to`. Like SF, we do NOT test pin-ray membership and exclude
-    // ALL pinned pieces of the side to move. That approximation cuts both ways:
-    // excluding one of OUR recapturers under-estimates the exchange, excluding
-    // one of THEIRS (when `to` happens to sit on its pin ray) over-estimates it
-    // — see `see_pin_still_applies_while_pinner_alive`. Both are accepted.
-    // The one case we do handle exactly is a captured pinner (below).
-    // Returns (pinned pieces of `us`, the enemy slider squares doing the pinning).
-    let pin_info = |us: Color| -> (Bitboard, Bitboard) {
-        let them = flip_color(us);
-        let ksq = board.king_sq(us) as u32;
-        let occ_all = board.occupied();
-        let their_diag = (board.pieces[BISHOP as usize] | board.pieces[QUEEN as usize]) & board.colors[them as usize];
-        let their_orth = (board.pieces[ROOK as usize] | board.pieces[QUEEN as usize]) & board.colors[them as usize];
-        let (mut pinned, mut pinners) = (0u64, 0u64);
-        // `bishop_attacks(ksq, 0)` / `rook_attacks(ksq, 0)` are by definition the
-        // empty-board rays, which we already keep in a 512-byte table each. Going
-        // through the magic path for them costs a PEXT plus a load from the
-        // multi-hundred-KB attack table for a value that never varies.
-        let mut p = bishop_attacks_empty(ksq) & their_diag;
-        while p != 0 { let sq = pop_lsb(&mut p); let b = crate::bitboard::between(ksq, sq) & occ_all; if popcount(b) == 1 && b & board.colors[us as usize] != 0 { pinned |= b; pinners |= 1u64 << sq; } }
-        let mut p = rook_attacks_empty(ksq) & their_orth;
-        while p != 0 { let sq = pop_lsb(&mut p); let b = crate::bitboard::between(ksq, sq) & occ_all; if popcount(b) == 1 && b & board.colors[us as usize] != 0 { pinned |= b; pinners |= 1u64 << sq; } }
-        (pinned, pinners)
-    };
-    // Filled on first touch, per colour. The swap loop only ever consults the
-    // masks for the side currently to move, and for that side it needs both
-    // halves of one `pin_info` call: `pinned` of `stm` and the pinners of its
-    // opponent are exactly what `pin_info(stm)` returns. Computing both colours
-    // up front therefore did two king-ray scans where most calls use one and
-    // many use none — the loop commonly breaks on the first `stm_attackers == 0`
-    // test, before any pin mask is read. Board state read by `pin_info` (kings,
-    // pieces, colours, the original occupancy) does not change across the loop,
-    // so a cached value stays valid for the whole call; only the `& occ` test
-    // against the live occupancy belongs inside the loop.
-    let mut pin_cache: [Option<(Bitboard, Bitboard)>; 2] = [None, None];
-
     loop {
         let mut stm_attackers = attackers & board.colors[stm as usize];
         if stm_attackers == 0 {
             break;
         }
-        let (pinned_stm, pinners_them) =
-            *pin_cache[stm as usize].get_or_insert_with(|| pin_info(stm));
+        let (pinned_stm, pinners_them) = pins.get_or_compute(board, stm);
         // Exclude pinned pieces from recapturing (they cannot legally move off
         // the pin ray) — but ONLY while the pinner is still on the board. Once
         // the pinner has been captured (including as the very first capture,

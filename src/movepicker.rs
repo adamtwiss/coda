@@ -15,7 +15,7 @@ use crate::bitboard::*;
 use crate::board::Board;
 use crate::eval::see_value;
 use crate::movegen::{generate_captures_into, generate_evasions_into, generate_quiets_into, MoveList};
-use crate::see::see_ge;
+use crate::see::{see_ge_cached, SeePins};
 use crate::types::*;
 
 const MAX_HISTORY: i32 = 16384;
@@ -389,17 +389,23 @@ impl MovePicker {
     /// indirect-jump pair on every call.
     #[inline(always)]
     pub fn next(&mut self, board: &Board) -> Move {
+        let mut pins = SeePins::empty();
+        self.next_with_pins(board, &mut pins)
+    }
+
+    #[inline(always)]
+    pub fn next_with_pins(&mut self, board: &Board, see_pins: &mut SeePins) -> Move {
         // Picking stages have contiguous discriminants — see Stage definition.
         if self.index < self.moves.len
             && (self.stage as u8).wrapping_sub(PICK_BASE) < 4
         {
             return self.pick_best();
         }
-        self.next_slow(board)
+        self.next_slow(board, see_pins)
     }
 
     #[inline(never)]
-    fn next_slow(&mut self, board: &Board) -> Move {
+    fn next_slow(&mut self, board: &Board, see_pins: &mut SeePins) -> Move {
         loop {
             match self.stage {
                 Stage::TTMove => {
@@ -419,7 +425,7 @@ impl MovePicker {
                 }
 
                 Stage::GenerateCaptures => {
-                    self.generate_and_score_captures(board);
+                    self.generate_and_score_captures(board, see_pins);
                     self.stage = Stage::GoodCaptures;
                     self.index = 0;
                 }
@@ -438,7 +444,7 @@ impl MovePicker {
                 }
 
                 Stage::GenerateQuiets => {
-                    self.generate_and_score_quiets(board);
+                    self.generate_and_score_quiets(board, see_pins);
                     self.stage = Stage::Quiets;
                 }
 
@@ -547,7 +553,7 @@ impl MovePicker {
     /// `[bad_start..MAX_MOVES]` in exact forward generation order so MovePicker's
     /// persistent frame does not carry separate bad-capture arrays across recursion.
     #[inline(never)]
-    fn generate_and_score_captures(&mut self, board: &Board) {
+    fn generate_and_score_captures(&mut self, board: &Board, see_pins: &mut SeePins) {
         self.moves.clear();
         generate_captures_into(board, &mut self.moves);
         let generated = self.moves.len;
@@ -569,7 +575,7 @@ impl MovePicker {
             let capt_hist = capt_hist_score_static(board, history, m);
             let cap_score = mvv_lva(board, m) + capt_hist;
             let see_threshold = -capt_hist * see_hist_scale / MAX_HISTORY;
-            if !see_ge(board, m, see_threshold) {
+            if !see_ge_cached(board, m, see_threshold, see_pins) {
                 if bad_len < 256 {
                     bad_moves[bad_len].write(m);
                     bad_scores[bad_len].write(cap_score);
@@ -594,7 +600,7 @@ impl MovePicker {
     }
 
     /// Generate and score quiets. TT move is filtered out.
-    fn generate_and_score_quiets(&mut self, board: &Board) {
+    fn generate_and_score_quiets(&mut self, board: &Board, see_pins: &mut SeePins) {
         let mut dc_candidates: Bitboard = 0;
         let checking_sqs: [Bitboard; 6] = {
             let opponent = if board.side_to_move == 0 { 1u8 } else { 0u8 };
@@ -790,7 +796,7 @@ impl MovePicker {
                 || ((dc_candidates & (1u64 << from) != 0 || move_flags(m) == FLAG_CASTLE)
                     && board.gives_direct_check(m));
             if gives_check
-                && see_ge(board, m, -quiet_check_see_margin) {
+                && see_ge_cached(board, m, -quiet_check_see_margin, see_pins) {
                 score += quiet_check_bonus;
             }
 
@@ -2012,7 +2018,8 @@ mod quiet_check_bonus_tests {
             &board, NO_MOVE, 0, board.checkers(), board.pinned(), &h, &c, NO_MOVE, None,
             Default::default(), &ps,
         );
-        mp.generate_and_score_quiets(&board);
+        let mut pins = SeePins::empty();
+        mp.generate_and_score_quiets(&board, &mut pins);
         (0..mp.moves.len)
             .map(|i| (mp.moves.get(i), unsafe { mp.scores[i].assume_init() }))
             .collect()
