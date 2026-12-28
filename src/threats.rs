@@ -585,6 +585,10 @@ impl ThreatPair {
 // that invariant is undefined behaviour.
 struct ThreatTables {
     pairs: [[ThreatPair; NUM_COLORED_PIECES]; NUM_COLORED_PIECES],
+    /// Pre-fused `(white_base, black_base)` per white-relative `(attacker, victim)`
+    /// pair for `collect_threat_rows_dual` (one load instead of two `pairs` loads
+    /// plus `flipped_colored_piece(victim)`).
+    pair_bases: [[(i32, i32); NUM_COLORED_PIECES]; NUM_COLORED_PIECES],
     from_offset: [[i32; 64]; NUM_COLORED_PIECES],
     /// Empty-board attack set per attacker and from-square; `ray_rank` derives
     /// a target's rank from it. 6 KB, replacing a precomputed
@@ -592,6 +596,7 @@ struct ThreatTables {
     /// whose loads sat between each decoded delta and its weight-row prefetch.
     empty_attacks: [[Bitboard; 64]; NUM_COLORED_PIECES],
     num_features: usize,
+    king_attacker: bool,
 }
 
 impl ThreatTables {
@@ -619,10 +624,14 @@ static THREAT_TABLES_NOKING: std::sync::OnceLock<ThreatTables> = std::sync::Once
 /// constructed table set, and net loads happen before search threads spawn.
 static ACTIVE_TABLES: std::sync::atomic::AtomicPtr<ThreatTables> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-/// Mirrors the active set's king-attacker flag for the generation-side skips
-/// (hot path: avoids dereferencing the table pointer just to read one bool).
+/// Mirrors the active set's king-attacker flag for the generation-side skips.
 static KING_ATTACKER_ON: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
+/// Diagnostic ablation flag (`CODA_NO_SLIDER_SEES=1`), initialised once in
+/// `init_threats()` so `push_threats_for_piece` reads a Relaxed bool instead
+/// of a `OnceLock` Acquire barrier (`LDAR` on aarch64).
+static SKIP_SLIDER_SEES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Feature counts of the two supported threat spaces.
 pub const THREAT_FEATURES_KING: usize = 66864;
@@ -820,6 +829,7 @@ pub fn init_threats() {
     let ptr = THREAT_TABLES_KING.get().expect("just set")
         as *const ThreatTables as *mut ThreatTables;
     KING_ATTACKER_ON.store(true, Ordering::Release);
+    SKIP_SLIDER_SEES.store(std::env::var("CODA_NO_SLIDER_SEES").is_ok(), Ordering::Relaxed);
     ACTIVE_TABLES.store(ptr, Ordering::Release);
     // Deliberately no banner here. Both counts are compile-time constants (the
     // debug_asserts above pin them), and the space the loaded net actually
@@ -888,13 +898,22 @@ fn build_threat_tables(king_attacker: bool) -> ThreatTables {
         }
     }
 
+    let mut pair_bases = [[(0i32, 0i32); NUM_COLORED_PIECES]; NUM_COLORED_PIECES];
+    for att in 0..NUM_COLORED_PIECES {
+        let att_b = flipped_colored_piece(att);
+        for vic in 0..NUM_COLORED_PIECES {
+            let vic_b = flipped_colored_piece(vic);
+            pair_bases[att][vic] = (pairs[att][vic].base, pairs[att_b][vic_b].base);
+        }
+    }
+
     for cp in 0..NUM_COLORED_PIECES {
         for from in 0..64u32 {
             empty_attacks[cp][from as usize] = piece_attacks_empty(cp, from);
         }
     }
 
-    ThreatTables { pairs, from_offset, empty_attacks, num_features }
+    ThreatTables { pairs, pair_bases, from_offset, empty_attacks, num_features, king_attacker }
 }
 
 /// Compute a single threat feature index.
@@ -902,6 +921,33 @@ fn build_threat_tables(king_attacker: bool) -> ThreatTables {
 /// Returns negative if this pair is excluded (should be skipped).
 /// `pov` is the perspective (WHITE or BLACK).
 /// `mirrored` is true when the perspective king is on files e-h.
+#[inline(always)]
+fn threat_index_with(
+    tables: &ThreatTables,
+    attacker_cp: usize,
+    from: u32,
+    victim_cp: usize,
+    to: u32,
+    mirrored: bool,
+    pov: Color,
+) -> i32 {
+    let attacker = if pov == BLACK { (attacker_cp + 6) % 12 } else { attacker_cp };
+    let victim = if pov == BLACK { (victim_cp + 6) % 12 } else { victim_cp };
+
+    let pair = tables.pairs[attacker][victim];
+    if pair.skip(from, to) {
+        return -1;
+    }
+
+    let flip = (7 * mirrored as u32) ^ (56 * pov as u32);
+    let from_f = (from ^ flip) as usize;
+    let to_f = (to ^ flip) as usize;
+
+    pair.base
+        + tables.from_offset[attacker][from_f]
+        + tables.ray_rank(attacker, from_f, to_f)
+}
+
 #[inline]
 pub fn threat_index(
     attacker_cp: usize, // colored piece index of attacker
@@ -911,28 +957,7 @@ pub fn threat_index(
     mirrored: bool,
     pov: Color,
 ) -> i32 {
-    // Colored-piece indices are stored white-relative; remap to POV.
-    let attacker = if pov == BLACK { (attacker_cp + 6) % 12 } else { attacker_cp };
-    let victim = if pov == BLACK { (victim_cp + 6) % 12 } else { victim_cp };
-
-    let tables = get_threat_tables();
-    let pair = tables.pairs[attacker][victim];
-    // The symmetric-pair tie-break is decided on PHYSICAL squares (pre-flip) so
-    // both perspectives make the same choice — matching how the net was trained.
-    // (A perspective-flipped tie-break here previously caused a ~3-5% NTM
-    // feature mismatch vs training.)
-    if pair.skip(from, to) {
-        return -1;
-    }
-
-    // The perspective flip applies only to the square-indexed tables below.
-    let flip = (7 * mirrored as u32) ^ (56 * pov as u32);
-    let from_f = (from ^ flip) as usize;
-    let to_f = (to ^ flip) as usize;
-
-    pair.base
-        + tables.from_offset[attacker][from_f]
-        + tables.ray_rank(attacker, from_f, to_f)
+    threat_index_with(get_threat_tables(), attacker_cp, from, victim_cp, to, mirrored, pov)
 }
 
 /// Enumerate all threat features active in a position.
@@ -946,10 +971,14 @@ pub fn enumerate_threats<F: FnMut(usize)>(
     mirrored: bool,
     mut callback: F,
 ) {
+    let tables = get_threat_tables();
     let white_bb = colors_bb[WHITE as usize];
 
     for color in [WHITE, BLACK] {
         for pt in 0..6u8 {
+            if pt == KING && !tables.king_attacker {
+                continue;
+            }
             let mut piece_bb = pieces_bb[pt as usize] & colors_bb[color as usize];
             let cp = colored_piece(color, pt);
 
@@ -971,7 +1000,7 @@ pub fn enumerate_threats<F: FnMut(usize)>(
                     let victim_color = if white_bb & (1u64 << target_sq) != 0 { WHITE } else { BLACK };
                     let victim_cp = colored_piece(victim_color, victim_pt);
 
-                    let idx = threat_index(cp, sq, victim_cp, target_sq, mirrored, pov);
+                    let idx = threat_index_with(tables, cp, sq, victim_cp, target_sq, mirrored, pov);
                     if idx >= 0 {
                         callback(idx as usize);
                     }
@@ -1230,10 +1259,11 @@ pub fn push_threats_on_move(
     // Transit occupancy for the moving piece: occ ^ to_bb
     let occ_transit = occ ^ (1u64 << to);
 
+    let tables = get_threat_tables();
     // Remove threats from old square
-    push_threats_for_piece(deltas, pieces_bb, colors_bb, mailbox, occ_transit, white_bb, cp, piece_color, piece_type, from, false);
+    push_threats_for_piece(deltas, tables, pieces_bb, colors_bb, mailbox, occ_transit, white_bb, cp, piece_color, piece_type, from, false);
     // Add threats at new square
-    push_threats_for_piece(deltas, pieces_bb, colors_bb, mailbox, occ_transit, white_bb, cp, piece_color, piece_type, to, true);
+    push_threats_for_piece(deltas, tables, pieces_bb, colors_bb, mailbox, occ_transit, white_bb, cp, piece_color, piece_type, to, true);
 }
 
 /// The slice of `Board` that threat generation reads: piece bitboards, colour
@@ -1493,18 +1523,13 @@ pub fn push_threats_on_change(
 ) {
     let white_bb = colors_bb[WHITE as usize];
     let cp = colored_piece(piece_color, piece_type);
-    push_threats_for_piece(deltas, pieces_bb, colors_bb, mailbox, occ, white_bb, cp, piece_color, piece_type, square, add);
+    let tables = get_threat_tables();
+    push_threats_for_piece(deltas, tables, pieces_bb, colors_bb, mailbox, occ, white_bb, cp, piece_color, piece_type, square, add);
 }
 
-/// Ablation flag (CODA_NO_SLIDER_SEES=1): skip emitting step-2 "slider-sees"
-/// threat deltas (incoming slider attacks on the square). NOT bit-identical —
-/// the net was trained with these features, so eval is wrong/weaker; this is a
-/// fast NPS-impact test of the feature type's cost. Cached once.
-#[inline]
+#[inline(always)]
 fn skip_slider_sees() -> bool {
-    use std::sync::OnceLock;
-    static F: OnceLock<bool> = OnceLock::new();
-    *F.get_or_init(|| std::env::var("CODA_NO_SLIDER_SEES").is_ok())
+    SKIP_SLIDER_SEES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Core: compute all threat deltas for a piece on a square.
@@ -1514,6 +1539,7 @@ fn skip_slider_sees() -> bool {
 /// 3. Non-sliders (pawns, knights, kings) that attack this square
 fn push_threats_for_piece(
     deltas: &mut Vec<RawThreatDelta>,
+    tables: &ThreatTables,
     pieces_bb: &[Bitboard; 6],
     colors_bb: &[Bitboard; 2],
     mailbox: &[u8; 64],
@@ -1525,7 +1551,6 @@ fn push_threats_for_piece(
     square: u32,
     add: bool,
 ) {
-    let tables = get_threat_tables();
     #[cfg(feature = "profile-threats")]
     let fn_start_tsc = crate::threats::thr_stats::rdtsc();
     #[cfg(feature = "profile-threats")]
@@ -1537,26 +1562,28 @@ fn push_threats_for_piece(
     #[cfg(feature = "profile-threats")]
     let s1_deltas_before = deltas.len() as u64;
 
-    // Step 2 needs the rook and bishop rays from `square` under this same
-    // `occ`, and those are exactly a slider's own attack set here. Computing
-    // them first lets step 1 select the piece's attacks from them instead of
-    // calling `piece_attacks_occ`, which repeated one or two of the same magic
-    // lookups behind an out-of-line call and a jump table.
     let rook_att = rook_attacks(square, occ);
     let bishop_att = bishop_attacks(square, occ);
 
-    // No-king space: the king emits no attacker-side features, so skip the
-    // enumeration rather than emitting deltas the index mapping discards.
-    let my_attacks = match piece_type {
-        PAWN => pawn_attacks(piece_color, square),
-        KNIGHT => knight_attacks(square),
-        BISHOP => bishop_att,
-        ROOK => rook_att,
-        QUEEN => bishop_att | rook_att,
-        KING if king_attacker_on() => king_attacks(square),
-        _ => 0,
+    // Pre-mask by tracked victims from PIECE_INTERACTION_MAP so untracked
+    // (attacker, victim) pairs (e.g. kings, pawn->bishop/queen, slider->queen)
+    // are skipped in one bitboard AND instead of per-square mailbox+pair checks.
+    let (my_attacks, victim_mask) = match piece_type {
+        PAWN => (
+            pawn_attacks(piece_color, square),
+            pieces_bb[PAWN as usize] | pieces_bb[KNIGHT as usize] | pieces_bb[ROOK as usize],
+        ),
+        KNIGHT => (knight_attacks(square), !pieces_bb[KING as usize]),
+        BISHOP => (bishop_att, !(pieces_bb[QUEEN as usize] | pieces_bb[KING as usize])),
+        ROOK => (rook_att, !(pieces_bb[QUEEN as usize] | pieces_bb[KING as usize])),
+        QUEEN => (bishop_att | rook_att, !pieces_bb[KING as usize]),
+        KING if tables.king_attacker => (
+            king_attacks(square),
+            !(pieces_bb[QUEEN as usize] | pieces_bb[KING as usize]),
+        ),
+        _ => (0, 0),
     };
-    let mut attacked_occ = my_attacks & occ;
+    let mut attacked_occ = my_attacks & occ & victim_mask;
     while attacked_occ != 0 {
         let target_sq = attacked_occ.trailing_zeros();
         attacked_occ &= attacked_occ - 1;
@@ -1627,7 +1654,12 @@ fn push_threats_for_piece(
     // bitwise ops. Savings per skipped slider: 2 magic lookups.
     // Break-even at 1 skipped slider.
 
-    let emit_slider_sees = !skip_slider_sees();
+    // Along each ray from `square`, `(rook_att | bishop_att) & occ` contains
+    // ONLY the first occupant in that direction, so intersecting with
+    // `ray_extension(slider_sq, square)` yields at most one bit (`y_sq`) with
+    // zero direction branch (`slider_sq < square`).
+    let ray_occ = (rook_att | bishop_att) & occ & !pieces_bb[KING as usize];
+    let emit_slider_sees = !skip_slider_sees() && piece_type != KING;
     let mut sliders = (diagonal_sliders | orthogonal_sliders) & occ;
     while sliders != 0 {
         let slider_sq = sliders.trailing_zeros();
@@ -1637,43 +1669,14 @@ fn push_threats_for_piece(
         let slider_color = if white_bb & (1u64 << slider_sq) != 0 { WHITE } else { BLACK };
         let slider_cp = colored_piece(slider_color, slider_pt);
 
-        // X-ray book-keeping when the piece at `square` appears/disappears:
-        //
-        //   Let Y = first piece past `square` on the slider's ray.
-        //   Let Z = piece past Y on the same ray (if any).
-        //
-        // When the piece at `square` appears, the slider's feature for Y is
-        // unchanged — was a direct threat, becomes an x-ray to the same index.
-        // The slider's feature for Z (previously x-ray through Y) is LOST
-        // because x-ray depth is only 1 past the first blocker. When the
-        // piece at `square` disappears, Z is GAINED. The Y feature is
-        // unchanged in both directions.
-        //
-        // The slider's direct attack on `square` itself is emitted below.
-        // This block emits only the Z-level delta.
-        {
-            // X-ray OFF: the slider's direct attack on the first piece past
-            // `square` (Y) is blocked/unblocked as `square` appears/vanishes.
-            // With x-ray ON that direct feature is PRESERVED as an x-ray to the
-            // same index (Y "unchanged", handled by the block above). With x-ray
-            // OFF there is no x-ray to preserve it, so the Y-level direct feature
-            // must be removed/added here. Gating this block on x-ray leaves the
-            // incremental accumulator over-counting Y for --xray 0 nets — good
-            // static eval (full recompute) but broken search play.
-            // Regression: fuzz_random_walk_xray_off.
-            let y_candidates = crate::bitboard::ray_extension(slider_sq, square) & occ;
-            if y_candidates != 0 {
-                let y_sq = if slider_sq < square {
-                    y_candidates.trailing_zeros()
-                } else {
-                    63 - y_candidates.leading_zeros()
-                };
-                let ypt = mailbox[y_sq as usize];
-                if ypt < 6 {
-                    let ycolor = if white_bb & (1u64 << y_sq) != 0 { WHITE } else { BLACK };
-                    push_delta(deltas, tables, slider_cp as usize, slider_sq as u32,
-                        colored_piece(ycolor, ypt), y_sq as u32, !add);
-                }
+        let y_bb = crate::bitboard::ray_extension(slider_sq, square) & ray_occ;
+        if y_bb != 0 {
+            let y_sq = y_bb.trailing_zeros();
+            let ypt = mailbox[y_sq as usize];
+            if ypt < 6 {
+                let ycolor = if white_bb & (1u64 << y_sq) != 0 { WHITE } else { BLACK };
+                push_delta(deltas, tables, slider_cp as usize, slider_sq as u32,
+                    colored_piece(ycolor, ypt), y_sq as u32, !add);
             }
         }
 
@@ -1776,24 +1779,35 @@ fn push_threats_for_piece(
     #[cfg(feature = "profile-threats")]
     let s3_deltas_before = deltas.len() as u64;
 
-    // 3. Non-sliding pieces that attack this square
-    let black_pawns = pieces_bb[PAWN as usize] & colors_bb[BLACK as usize] & pawn_attacks(WHITE, square);
-    let white_pawns = pieces_bb[PAWN as usize] & colors_bb[WHITE as usize] & pawn_attacks(BLACK, square);
-    let knights = pieces_bb[KNIGHT as usize] & knight_attacks(square);
-    let kings = if king_attacker_on() {
-        pieces_bb[KING as usize] & king_attacks(square)
-    } else {
-        0
-    };
-
-    let mut non_sliders = (black_pawns | white_pawns | knights | kings) & occ;
-    while non_sliders != 0 {
-        let ns_sq = non_sliders.trailing_zeros();
-        non_sliders &= non_sliders - 1;
-        let ns_pt = mailbox[ns_sq as usize];
-        if ns_pt >= 6 { continue; }
-        let ns_color = if white_bb & (1u64 << ns_sq) != 0 { WHITE } else { BLACK };
-        push_delta(deltas, tables, colored_piece(ns_color, ns_pt), ns_sq as u32, cp, square, add);
+    // 3. Non-sliding pieces that attack this square (filtered by tracked victims:
+    // kings are never tracked victims; queens are only tracked from knights among
+    // non-sliders; bishops are never tracked from pawns).
+    if piece_type != KING {
+        let knights = pieces_bb[KNIGHT as usize] & knight_attacks(square);
+        let mut non_sliders = if piece_type == QUEEN {
+            knights & occ
+        } else {
+            let pawns = if piece_type != BISHOP {
+                (pieces_bb[PAWN as usize] & colors_bb[BLACK as usize] & pawn_attacks(WHITE, square))
+                    | (pieces_bb[PAWN as usize] & colors_bb[WHITE as usize] & pawn_attacks(BLACK, square))
+            } else {
+                0
+            };
+            let kings = if tables.king_attacker {
+                pieces_bb[KING as usize] & king_attacks(square)
+            } else {
+                0
+            };
+            (pawns | knights | kings) & occ
+        };
+        while non_sliders != 0 {
+            let ns_sq = non_sliders.trailing_zeros();
+            non_sliders &= non_sliders - 1;
+            let ns_pt = mailbox[ns_sq as usize];
+            if ns_pt >= 6 { continue; }
+            let ns_color = if white_bb & (1u64 << ns_sq) != 0 { WHITE } else { BLACK };
+            push_delta(deltas, tables, colored_piece(ns_color, ns_pt), ns_sq as u32, cp, square, add);
+        }
     }
 
     #[cfg(feature = "profile-threats")]
@@ -1981,10 +1995,12 @@ pub unsafe fn collect_threat_rows(
     adds_ptr: *mut usize,
     subs_ptr: *mut usize,
 ) -> (usize, usize) {
+    let tables = get_threat_tables();
     let mut n_adds = 0usize;
     let mut n_subs = 0usize;
     for delta in deltas {
-        let idx = threat_index(
+        let idx = threat_index_with(
+            tables,
             delta.attacker_cp() as usize,
             delta.from_sq() as u32,
             delta.victim_cp() as usize,
@@ -2218,13 +2234,13 @@ pub unsafe fn collect_threat_rows_dual(
         // Generation emits only deltas that yield a feature (`push_delta`),
         // so every delta here is valid for both perspectives and needs no
         // masking; the checks stay as debug assertions.
-        let pair_w = tables.pairs[attacker][victim];
+        let (base_w, base_b) = tables.pair_bases[attacker][victim];
         let from_w = (from ^ flip_w) as usize;
         let to_w = (to ^ flip_w) as usize;
-        let idx_w = pair_w.base
+        let idx_w = base_w
             + tables.from_offset[attacker][from_w]
             + tables.ray_rank(attacker, from_w, to_w);
-        debug_assert!(!pair_w.skip(from, to) && (idx_w as usize) < num_threats);
+        debug_assert!(!tables.pairs[attacker][victim].skip(from, to) && (idx_w as usize) < num_threats);
         unsafe {
             adds_w_ptr.add(n_adds_w).write(idx_w as usize);
             subs_w_ptr.add(n_subs_w).write(idx_w as usize);
@@ -2234,14 +2250,12 @@ pub unsafe fn collect_threat_rows_dual(
         n_subs_w += !add as usize;
 
         let attacker_b = flipped_colored_piece(attacker);
-        let victim_b = flipped_colored_piece(victim);
-        let pair_b = tables.pairs[attacker_b][victim_b];
         let from_b = (from ^ flip_b) as usize;
         let to_b = (to ^ flip_b) as usize;
-        let idx_b = pair_b.base
+        let idx_b = base_b
             + tables.from_offset[attacker_b][from_b]
             + tables.ray_rank(attacker_b, from_b, to_b);
-        debug_assert!(!pair_b.skip(from, to) && (idx_b as usize) < num_threats);
+        debug_assert!(!tables.pairs[attacker_b][flipped_colored_piece(victim)].skip(from, to) && (idx_b as usize) < num_threats);
         unsafe {
             adds_b_ptr.add(n_adds_b).write(idx_b as usize);
             subs_b_ptr.add(n_subs_b).write(idx_b as usize);

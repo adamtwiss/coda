@@ -902,6 +902,38 @@ impl Board {
         self.sole_slider_blockers(self.king_sq(us) as u32, flip_color(us), us)
     }
 
+    /// Return `(pinned, pinners)` for `us` in one king-ray scan: `pinned` holds
+    /// pieces of `us` that are the sole blocker between `us`'s king and an
+    /// enemy slider; `pinners` holds those enemy slider squares.
+    #[inline]
+    pub fn pinned_and_pinners_for(&self, us: Color) -> (Bitboard, Bitboard) {
+        let them = flip_color(us);
+        let ksq = self.king_sq(us) as u32;
+        let occ = self.occupied();
+        let us_bb = self.colors[us as usize];
+        let diag_sliders = (self.pieces[BISHOP as usize] | self.pieces[QUEEN as usize]) & self.colors[them as usize];
+        let orth_sliders = (self.pieces[ROOK as usize] | self.pieces[QUEEN as usize]) & self.colors[them as usize];
+
+        let (mut pinned, mut pinners) = (0u64, 0u64);
+        for mut potential in [bishop_attacks_empty(ksq) & diag_sliders, rook_attacks_empty(ksq) & orth_sliders] {
+            while potential != 0 {
+                let slider_sq = pop_lsb(&mut potential);
+                let blockers = between(ksq, slider_sq) & occ;
+                if (blockers & blockers.wrapping_sub(1)) == 0 && (blockers & us_bb) != 0 {
+                    pinned |= blockers;
+                    pinners |= 1u64 << slider_sq;
+                }
+            }
+        }
+        (pinned, pinners)
+    }
+
+    /// Return `(pinned, pinners)` for the side to move.
+    #[inline]
+    pub fn pinned_and_pinners(&self) -> (Bitboard, Bitboard) {
+        self.pinned_and_pinners_for(self.side_to_move)
+    }
+
     /// Discovered-check candidates: side-to-move pieces that are the only
     /// piece between one of our own sliders and the enemy king. Moving one
     /// off that line uncovers check. The same sole-blocker scan as
@@ -918,15 +950,18 @@ impl Board {
 
         let diag_sliders = (self.pieces[BISHOP as usize] | self.pieces[QUEEN as usize]) & self.colors[slider_color as usize];
         let orth_sliders = (self.pieces[ROOK as usize] | self.pieces[QUEEN as usize]) & self.colors[slider_color as usize];
+        let blocker_bb = self.colors[blocker_color as usize];
 
         let mut result = 0u64;
 
         // Bishop/queen lines, then rook/queen lines.
+        // `(b & (b - 1)) == 0 && (b & blocker_bb) != 0` is exact for
+        // `popcount(b) == 1 && (b & blocker_bb) != 0` without aarch64 GP->NEON cnt.
         for mut potential in [bishop_attacks_empty(ksq) & diag_sliders, rook_attacks_empty(ksq) & orth_sliders] {
             while potential != 0 {
                 let slider_sq = pop_lsb(&mut potential);
                 let blockers = between(ksq, slider_sq) & occ;
-                if popcount(blockers) == 1 && blockers & self.colors[blocker_color as usize] != 0 {
+                if (blockers & blockers.wrapping_sub(1)) == 0 && (blockers & blocker_bb) != 0 {
                     result |= blockers;
                 }
             }

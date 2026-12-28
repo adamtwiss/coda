@@ -15,7 +15,7 @@ use crate::bitboard::*;
 use crate::board::Board;
 use crate::eval::see_value;
 use crate::movegen::{generate_captures_into, generate_evasions_into, generate_quiets_into, MoveList};
-use crate::see::see_ge;
+use crate::see::{see_ge_cached, SeePins};
 use crate::types::*;
 
 const MAX_HISTORY: i32 = 16384;
@@ -71,6 +71,14 @@ pub struct History {
     /// captured_type uses 0-6 scheme (0=empty, 1=pawn, ..., 6=king).
     /// int16 values (i32 causes different gravity behavior).
     pub capture: [[[i16; 7]; 64]; CONT_PLANES],
+    /// Expected static-eval change of a quiet move: [piece 0-11][to], in
+    /// 1/16 cp, relative to `eval_gain_mean`. Trained from the evals the search
+    /// computes anyway, so a quiet is rated before it has ever failed or cut.
+    pub eval_gain: [[i16; 64]; CONT_PLANES],
+    /// Running mean of that change over all quiets, in 1/1024 cp. Entries are
+    /// deviations from it, so an untrained entry (0) means "average move" and
+    /// the net's tempo bias drops out.
+    pub eval_gain_mean: i32,
 }
 
 /// All-zero stand-ins for a continuation plane / pawn-history row that does
@@ -119,6 +127,8 @@ impl History {
     pub fn clear(&mut self) {
         self.main = [[[[0; 64]; 64]; 2]; 2];
         self.capture = [[[0i16; 7]; 64]; CONT_PLANES];
+        self.eval_gain = [[0; 64]; CONT_PLANES];
+        self.eval_gain_mean = 0;
     }
 
     /// Copy all table contents from `src`. Used to seed Lazy SMP
@@ -129,6 +139,21 @@ impl History {
     pub fn copy_from(&mut self, src: &History) {
         self.main = src.main;
         self.capture = src.capture;
+        self.eval_gain = src.eval_gain;
+        self.eval_gain_mean = src.eval_gain_mean;
+    }
+
+    /// Learn from a quiet move that changed the mover's static eval by `gain`
+    /// cp. The clamp keeps one tactical swing from dominating the mean and
+    /// keeps every entry inside i16 (|deviation| <= 800 cp = 12800 units).
+    #[inline]
+    pub fn update_eval_gain(&mut self, piece: usize, to: u8, gain: i32) {
+        let gain = gain.clamp(-400, 400);
+        let deviation = gain - (self.eval_gain_mean >> 10);
+        self.eval_gain_mean += deviation;
+        let entry = &mut self.eval_gain[piece][to as usize];
+        let v = *entry as i32;
+        *entry = (v + (deviation * 16 - v) / 8) as i16;
     }
 
     /// Age all history tables by multiplying by factor/divisor (e.g. 4/5 = 0.80).
@@ -389,17 +414,23 @@ impl MovePicker {
     /// indirect-jump pair on every call.
     #[inline(always)]
     pub fn next(&mut self, board: &Board) -> Move {
+        let mut pins = SeePins::empty();
+        self.next_with_pins(board, &mut pins)
+    }
+
+    #[inline(always)]
+    pub fn next_with_pins(&mut self, board: &Board, see_pins: &mut SeePins) -> Move {
         // Picking stages have contiguous discriminants — see Stage definition.
         if self.index < self.moves.len
             && (self.stage as u8).wrapping_sub(PICK_BASE) < 4
         {
             return self.pick_best();
         }
-        self.next_slow(board)
+        self.next_slow(board, see_pins)
     }
 
     #[inline(never)]
-    fn next_slow(&mut self, board: &Board) -> Move {
+    fn next_slow(&mut self, board: &Board, see_pins: &mut SeePins) -> Move {
         loop {
             match self.stage {
                 Stage::TTMove => {
@@ -419,7 +450,7 @@ impl MovePicker {
                 }
 
                 Stage::GenerateCaptures => {
-                    self.generate_and_score_captures(board);
+                    self.generate_and_score_captures(board, see_pins);
                     self.stage = Stage::GoodCaptures;
                     self.index = 0;
                 }
@@ -438,7 +469,7 @@ impl MovePicker {
                 }
 
                 Stage::GenerateQuiets => {
-                    self.generate_and_score_quiets(board);
+                    self.generate_and_score_quiets(board, see_pins);
                     self.stage = Stage::Quiets;
                 }
 
@@ -547,7 +578,7 @@ impl MovePicker {
     /// `[bad_start..MAX_MOVES]` in exact forward generation order so MovePicker's
     /// persistent frame does not carry separate bad-capture arrays across recursion.
     #[inline(never)]
-    fn generate_and_score_captures(&mut self, board: &Board) {
+    fn generate_and_score_captures(&mut self, board: &Board, see_pins: &mut SeePins) {
         self.moves.clear();
         generate_captures_into(board, &mut self.moves);
         let generated = self.moves.len;
@@ -569,7 +600,7 @@ impl MovePicker {
             let capt_hist = capt_hist_score_static(board, history, m);
             let cap_score = mvv_lva(board, m) + capt_hist;
             let see_threshold = -capt_hist * see_hist_scale / MAX_HISTORY;
-            if !see_ge(board, m, see_threshold) {
+            if !see_ge_cached(board, m, see_threshold, see_pins) {
                 if bad_len < 256 {
                     bad_moves[bad_len].write(m);
                     bad_scores[bad_len].write(cap_score);
@@ -594,7 +625,7 @@ impl MovePicker {
     }
 
     /// Generate and score quiets. TT move is filtered out.
-    fn generate_and_score_quiets(&mut self, board: &Board) {
+    fn generate_and_score_quiets(&mut self, board: &Board, see_pins: &mut SeePins) {
         let mut dc_candidates: Bitboard = 0;
         let checking_sqs: [Bitboard; 6] = {
             let opponent = if board.side_to_move == 0 { 1u8 } else { 0u8 };
@@ -644,6 +675,7 @@ impl MovePicker {
         let escape_bonus_by_pt: [i32; 8] = [
             0, escape_bonus_minor, escape_bonus_minor, escape_bonus_r, escape_bonus_q, 0, 0, 0,
         ];
+        let gain_weight = crate::search::QUIET_GAIN_MULT.load(Ordering::Relaxed);
         let quiet_check_bonus = crate::search::QUIET_CHECK_BONUS.load(Ordering::Relaxed);
         let quiet_check_see_margin = crate::search::QUIET_CHECK_SEE_MARGIN.load(Ordering::Relaxed);
         let kf_bonus = crate::search::KNIGHT_FORK_BONUS.load(Ordering::Relaxed);
@@ -764,6 +796,9 @@ impl MovePicker {
             // Pawn history (weight tunable via PAWN_HIST_MULT_10X)
             score += pw * pawn_plane[gp][to as usize] as i32;
 
+            // Expected eval change of the move (1/16 cp units).
+            score += history.eval_gain[gp][to as usize] as i32 * gain_weight / 16;
+
             // Null-move threat: bonus for escaping the threatened square
             if threat_sq >= 0 && from as i32 == threat_sq {
                 score += null_threat_escape_bonus;
@@ -790,7 +825,7 @@ impl MovePicker {
                 || ((dc_candidates & (1u64 << from) != 0 || move_flags(m) == FLAG_CASTLE)
                     && board.gives_direct_check(m));
             if gives_check
-                && see_ge(board, m, -quiet_check_see_margin) {
+                && see_ge_cached(board, m, -quiet_check_see_margin, see_pins) {
                 score += quiet_check_bonus;
             }
 
@@ -2012,7 +2047,8 @@ mod quiet_check_bonus_tests {
             &board, NO_MOVE, 0, board.checkers(), board.pinned(), &h, &c, NO_MOVE, None,
             Default::default(), &ps,
         );
-        mp.generate_and_score_quiets(&board);
+        let mut pins = SeePins::empty();
+        mp.generate_and_score_quiets(&board, &mut pins);
         (0..mp.moves.len)
             .map(|i| (mp.moves.get(i), unsafe { mp.scores[i].assume_init() }))
             .collect()
@@ -2135,5 +2171,37 @@ mod ep_pseudo_legal_tests {
         // Control: the well-formed EP is still accepted.
         let b = Board::from_fen("4k3/8/8/Pp6/8/8/8/4K3 w - b6 0 1");
         assert!(is_pseudo_legal(&b, a5b6), "well-formed EP rejected");
+    }
+}
+
+#[cfg(test)]
+mod eval_gain_tests {
+    use super::*;
+
+    #[test]
+    fn eval_gain_is_relative_to_the_mean_and_bounded() {
+        let mut h = History::boxed_zeroed();
+        // Two moves, one 100 cp better than the other: the mean settles halfway
+        // and the entries on either side of it.
+        for _ in 0..20_000 {
+            h.update_eval_gain(1, 10, 40);
+            h.update_eval_gain(2, 20, -60);
+        }
+        assert!(((h.eval_gain_mean >> 10) + 10).abs() <= 1);
+        assert!((h.eval_gain[1][10] as i32 - 50 * 16).abs() <= 32);
+        assert!((h.eval_gain[2][20] as i32 + 50 * 16).abs() <= 32);
+
+        // Extreme swings stay inside i16 whichever way the mean leans.
+        for _ in 0..20_000 { h.update_eval_gain(3, 30, -30_000); }
+        let mut peak = 0;
+        for _ in 0..100 {
+            h.update_eval_gain(3, 30, 30_000);
+            assert!(h.eval_gain[3][30] >= 0);
+            peak = peak.max(h.eval_gain[3][30] as i32);
+        }
+        assert!((12_000..=12_800).contains(&peak), "peak {peak}");
+
+        h.clear();
+        assert_eq!((h.eval_gain[3][30], h.eval_gain_mean), (0, 0));
     }
 }
