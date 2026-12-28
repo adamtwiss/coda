@@ -1185,24 +1185,28 @@ const CORR_HIST_SIZE: usize = 16384;
 /// gravity step; they can never produce an out-of-range value.
 pub struct CorrTables {
     /// Pawn correction history: [stm][pawn_hash % size]
-    pawn: Box<[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]>,
+    pawn: [[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2],
     /// Non-pawn correction history: [stm][color][nonpawn_hash % size]
-    np: Box<[[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]; 2]>,
+    np: [[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]; 2],
+    /// Transition correction history: [stm][(hash(ply-1) ^ hash(ply)) % size]
+    trans: [[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2],
     /// Paired continuation correction: [prev_piece][prev_to][cur_piece][cur_to],
     /// packed 0..12 (CONT_PLANES). Read/updated at ply-2 and ply-4 offsets.
-    cont: Box<[[[[std::sync::atomic::AtomicI16; 64]; crate::movepicker::CONT_PLANES]; 64]; crate::movepicker::CONT_PLANES]>,
-    /// Transition correction history: [stm][(hash(ply-1) ^ hash(ply)) % size]
-    trans: Box<[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]>,
+    cont: [[[[std::sync::atomic::AtomicI16; 64]; crate::movepicker::CONT_PLANES]; 64]; crate::movepicker::CONT_PLANES],
 }
 
 impl CorrTables {
     fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(CorrTables {
-            pawn: alloc_zeroed_box(),
-            np: alloc_zeroed_box(),
-            cont: alloc_zeroed_box(),
-            trans: alloc_zeroed_box(),
-        })
+        // Single zeroed allocation embedded directly inside the Arc so every
+        // table access avoids the extra dependent Box pointer load.
+        unsafe {
+            let layout = std::alloc::Layout::new::<CorrTables>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut CorrTables;
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            std::sync::Arc::from(Box::from_raw(ptr))
+        }
     }
 
     /// Zero every table (ucinewgame). Shared, so one call clears for all threads.
@@ -2781,28 +2785,37 @@ fn cont_corr_value(info: &SearchInfo, ply: usize) -> i64 {
     sum
 }
 
+#[inline(always)]
+unsafe fn prefetch_corr_cell(ptr: *const std::sync::atomic::AtomicI16) {
+    #[cfg(target_arch = "x86_64")]
+    std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    #[cfg(target_arch = "aarch64")]
+    std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, preserves_flags, readonly));
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = ptr;
+}
+
 /// Prefetch the five correction-history rows `correction_value` will read
 /// for this position. Every index derives from board state (and the move
 /// stacks) available at node entry, so the fetch overlaps the TT probe and
 /// the NNUE eval that precede the read. Prefetch-only: never a correctness
-/// path. No-op off x86_64.
+/// path.
 #[inline(always)]
 fn prefetch_corr_rows(info: &SearchInfo, board: &Board, ply: usize) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
         let stm = board.side_to_move as usize;
         unsafe {
             let pawn_idx = (board.pawn_hash as usize) & (CORR_HIST_SIZE - 1);
-            _mm_prefetch(&info.corr.pawn[stm][pawn_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
+            prefetch_corr_cell(&info.corr.pawn[stm][pawn_idx]);
             let wnp_idx = (board.non_pawn_key[WHITE as usize] as usize) & (CORR_HIST_SIZE - 1);
-            _mm_prefetch(&info.corr.np[stm][WHITE as usize][wnp_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
+            prefetch_corr_cell(&info.corr.np[stm][WHITE as usize][wnp_idx]);
             let bnp_idx = (board.non_pawn_key[BLACK as usize] as usize) & (CORR_HIST_SIZE - 1);
-            _mm_prefetch(&info.corr.np[stm][BLACK as usize][bnp_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
+            prefetch_corr_cell(&info.corr.np[stm][BLACK as usize][bnp_idx]);
             if let Some(last) = board.undo_stack.last() {
                 if last.mv != NO_MOVE {
                     let trans_idx = ((board.hash ^ last.hash) as usize) & (CORR_HIST_SIZE - 1);
-                    _mm_prefetch(&info.corr.trans[stm][trans_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
+                    prefetch_corr_cell(&info.corr.trans[stm][trans_idx]);
                 }
             }
             // cont_corr rows: same index derivation as cont_corr_value.
@@ -2811,21 +2824,25 @@ fn prefetch_corr_rows(info: &SearchInfo, board: &Board, ply: usize) {
                 let cur_p = cur.moved_piece as usize;
                 let cur_t = cur.moved_to as usize;
                 if cur_p < crate::movepicker::CONT_PLANES && cur_t < 64 {
-                    for off in [2usize, 4] {
-                        if ply >= off {
-                            let prev = &info.ply_state[ply - off];
-                            let pp = prev.moved_piece as usize;
-                            let pt = prev.moved_to as usize;
-                            if pp < crate::movepicker::CONT_PLANES && pt < 64 {
-                                _mm_prefetch(&info.corr.cont[pp][pt][cur_p][cur_t] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
-                            }
+                    let prev2 = &info.ply_state[ply - 2];
+                    let pp2 = prev2.moved_piece as usize;
+                    let pt2 = prev2.moved_to as usize;
+                    if pp2 < crate::movepicker::CONT_PLANES && pt2 < 64 {
+                        prefetch_corr_cell(&info.corr.cont[pp2][pt2][cur_p][cur_t]);
+                    }
+                    if ply >= 4 {
+                        let prev4 = &info.ply_state[ply - 4];
+                        let pp4 = prev4.moved_piece as usize;
+                        let pt4 = prev4.moved_to as usize;
+                        if pp4 < crate::movepicker::CONT_PLANES && pt4 < 64 {
+                            prefetch_corr_cell(&info.corr.cont[pp4][pt4][cur_p][cur_t]);
                         }
                     }
                 }
             }
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (info, board, ply);
 }
 
@@ -2911,17 +2928,13 @@ fn corrected_eval(info: &SearchInfo, board: &Board, raw_eval: i32, ply: usize) -
     adjusted.clamp(-MATE_IN_MAX_PLY + 1, MATE_IN_MAX_PLY - 1)
 }
 
-/// Update correction history entry with gravity.
-fn update_corr_entry(entry: &std::sync::atomic::AtomicI16, scaled_err: i32, cap_div_10x: i32) {
-    // Proportional gravity (consensus: every top engine uses this)
-    // Self-limiting: values near the limit get pulled back harder
-    // cap_div_10x is stored × 10 (fixed-point); cap = LIMIT * 10 / cap_div_10x.
-    let cap = CORR_HIST_LIMIT * 10 / cap_div_10x.max(1);
-    let bonus = scaled_err.clamp(-cap, cap);
+/// Update correction history entry with gravity using pre-clamped `(bonus, abs_bonus)`.
+#[inline(always)]
+fn update_corr_entry_clamped(entry: &std::sync::atomic::AtomicI16, bonus: i32, abs_bonus: i32) {
     // Whole-value read-modify-write; a concurrent writer loses a step, never
     // the clamp (see CorrTables).
     let old = entry.load(Ordering::Relaxed) as i32;
-    let new = (old + bonus - old * bonus.abs() / CORR_HIST_LIMIT).clamp(-CORR_HIST_LIMIT, CORR_HIST_LIMIT);
+    let new = (old + bonus - old * abs_bonus / CORR_HIST_LIMIT).clamp(-CORR_HIST_LIMIT, CORR_HIST_LIMIT);
     entry.store(new as i16, Ordering::Relaxed);
 }
 
@@ -2934,13 +2947,7 @@ fn update_corr_entry(entry: &std::sync::atomic::AtomicI16, scaled_err: i32, cap_
 /// itself, which manufactures phantom evals in fortress positions. The sole
 /// caller passes `static_eval` for this reason; do not "correct" it to pass
 /// `raw_eval`.
-fn update_correction_history(info: &mut SearchInfo, board: &Board, search_score: i32, corrected_baseline: i32, depth: i32, ply: usize) {
-    // Consensus shape: feed the FULL error scaled by depth, clamping only the
-    // resulting bonus (at the gravity cap, in update_corr_entry). Pre-clamping
-    // the error instead — e.g. to ±3cp — turns corrhist into a sign-only
-    // integrator, with a max update of 21 against a cap near 341. No surveyed engine
-    // clamps the input error — every surveyed engine scales the full error by
-    // depth and clamps only at the output.
+fn update_correction_history(info: &SearchInfo, board: &Board, search_score: i32, corrected_baseline: i32, depth: i32, ply: usize) {
     let err = search_score - corrected_baseline;
     // Quadratic in depth: a shallow search's verdict is a noisy estimate of
     // the eval's error, a deep one a reliable estimate, and the gap between
@@ -2948,46 +2955,56 @@ fn update_correction_history(info: &mut SearchInfo, board: &Board, search_score:
     let weight = ((depth + 1) * (depth + 1) / tp(&CORR_UPDATE_QUAD_DIV).max(1))
         .clamp(1, tp(&CORR_UPDATE_WEIGHT_MAX));
     let scaled_err = err * weight * 10 / tp(&CORR_ERR_DIV_10X).max(10);
-    // Pass raw stored value; consumer treats it as fixed-point (×10).
+    // Compute cap and clamped bonus once for all 6 table updates. When bonus
+    // is zero, every entry is already within ±CORR_HIST_LIMIT so the gravity
+    // formula is an exact no-op — skip all 6 atomic RMWs.
     let cap_div = CORR_BONUS_CAP_DIV_10X.load(Ordering::Relaxed);
+    let cap = CORR_HIST_LIMIT * 10 / cap_div.max(1);
+    let bonus = scaled_err.clamp(-cap, cap);
+    if bonus == 0 {
+        return;
+    }
+    let abs_bonus = bonus.abs();
     let stm = board.side_to_move as usize;
 
     // Pawn correction
     let pawn_idx = (board.pawn_hash as usize) & (CORR_HIST_SIZE - 1);
-    update_corr_entry(&info.corr.pawn[stm][pawn_idx], scaled_err, cap_div);
+    update_corr_entry_clamped(&info.corr.pawn[stm][pawn_idx], bonus, abs_bonus);
 
     // Non-pawn corrections (per color)
     let white_np_idx = (board.non_pawn_key[WHITE as usize] as usize) & (CORR_HIST_SIZE - 1);
-    update_corr_entry(&info.corr.np[stm][WHITE as usize][white_np_idx], scaled_err, cap_div);
+    update_corr_entry_clamped(&info.corr.np[stm][WHITE as usize][white_np_idx], bonus, abs_bonus);
     let black_np_idx = (board.non_pawn_key[BLACK as usize] as usize) & (CORR_HIST_SIZE - 1);
-    update_corr_entry(&info.corr.np[stm][BLACK as usize][black_np_idx], scaled_err, cap_div);
+    update_corr_entry_clamped(&info.corr.np[stm][BLACK as usize][black_np_idx], bonus, abs_bonus);
 
-    // Continuation correction — paired 2-ply/4-ply (H1). Index by the LAST move
-    // (ply-1); update the ply-2 and ply-4 subtables. Reads moved_piece_stack
-    // into locals before mutating cont_corr (disjoint but same-struct borrow).
+    // Continuation correction — paired 2-ply/4-ply (sequential so aliasing
+    // repeats on ply-2 and ply-4 preserve exact update order).
     if ply >= 2 {
-        let cur = info.ply_state[ply - 1];
+        let cur = &info.ply_state[ply - 1];
         let cur_p = cur.moved_piece as usize;
         let cur_t = cur.moved_to as usize;
         if cur_p < crate::movepicker::CONT_PLANES && cur_t < 64 {
-            for off in [2usize, 4] {
-                if ply >= off {
-                    let prev = info.ply_state[ply - off];
-                    let pp = prev.moved_piece as usize;
-                    let pt = prev.moved_to as usize;
-                    if pp < crate::movepicker::CONT_PLANES && pt < 64 {
-                        update_corr_entry(&info.corr.cont[pp][pt][cur_p][cur_t], scaled_err, cap_div);
-                    }
+            let prev2 = &info.ply_state[ply - 2];
+            let pp2 = prev2.moved_piece as usize;
+            let pt2 = prev2.moved_to as usize;
+            if pp2 < crate::movepicker::CONT_PLANES && pt2 < 64 {
+                update_corr_entry_clamped(&info.corr.cont[pp2][pt2][cur_p][cur_t], bonus, abs_bonus);
+            }
+            if ply >= 4 {
+                let prev4 = &info.ply_state[ply - 4];
+                let pp4 = prev4.moved_piece as usize;
+                let pt4 = prev4.moved_to as usize;
+                if pp4 < crate::movepicker::CONT_PLANES && pt4 < 64 {
+                    update_corr_entry_clamped(&info.corr.cont[pp4][pt4][cur_p][cur_t], bonus, abs_bonus);
                 }
             }
         }
     }
     // Transition correction (zobrist-delta of last move in context)
-    if !board.undo_stack.is_empty() {
-        let last = &board.undo_stack[board.undo_stack.len() - 1];
+    if let Some(last) = board.undo_stack.last() {
         if last.mv != NO_MOVE {
             let trans_idx = ((board.hash ^ last.hash) as usize) & (CORR_HIST_SIZE - 1);
-            update_corr_entry(&info.corr.trans[stm][trans_idx], scaled_err, cap_div);
+            update_corr_entry_clamped(&info.corr.trans[stm][trans_idx], bonus, abs_bonus);
         }
     }
 }
@@ -9853,8 +9870,10 @@ mod tests {
     ///     updates produce equal magnitude changes from 0).
     /// Test shim: the tables are atomic; the unit tests reason about plain values.
     fn upd_test(e: &mut i32, scaled_err: i32, cap_div_10x: i32) {
+        let cap = CORR_HIST_LIMIT * 10 / cap_div_10x.max(1);
+        let bonus = scaled_err.clamp(-cap, cap);
         let a = std::sync::atomic::AtomicI16::new(*e as i16);
-        update_corr_entry(&a, scaled_err, cap_div_10x);
+        update_corr_entry_clamped(&a, bonus, bonus.abs());
         *e = a.load(Ordering::Relaxed) as i32;
     }
 
