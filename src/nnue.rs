@@ -2684,8 +2684,9 @@ unsafe fn neon_pairwise_pack(acc: &[i16], out: *mut u8, pw: usize) {
 }
 
 /// Pairwise pack with optional fused threat combine (NEON mirror of simd_pairwise_pack_fused).
-/// Compile-time specialized on `HAS_THREAT` and uses `vshrn_n_u16`/`vshrn_high_n_u16`
-/// (2 ops instead of 5: `prod <= 65025`, so `prod >> 9 <= 127 <= 255` is exact).
+/// Compile-time specialized on `HAS_THREAT` and uses `vshrn_n_u16::<8>` +
+/// `vshrn_high_n_u16::<8>` + `vshrq_n_u8::<1>` (3 ops instead of 5: `prod <= 65025`,
+/// so `prod >> 8 <= 254 <= 255` narrows losslessly before the final `>> 1`).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn neon_pairwise_pack_impl<const HAS_THREAT: bool>(
@@ -2714,8 +2715,8 @@ unsafe fn neon_pairwise_pack_impl<const HAS_THREAT: bool>(
         let cb1 = vminq_s16(vmaxq_s16(b1, zero), qa);
         let prod0 = vmulq_s16(ca0, cb0);
         let prod1 = vmulq_s16(ca1, cb1);
-        let lo = vshrn_n_u16::<9>(vreinterpretq_u16_s16(prod0));
-        let packed = vshrn_high_n_u16::<9>(lo, vreinterpretq_u16_s16(prod1));
+        let lo = vshrn_n_u16::<8>(vreinterpretq_u16_s16(prod0));
+        let packed = vshrq_n_u8::<1>(vshrn_high_n_u16::<8>(lo, vreinterpretq_u16_s16(prod1)));
         vst1q_u8(out.add(i), packed);
         i += 16;
     }
@@ -2729,7 +2730,7 @@ unsafe fn neon_pairwise_pack_impl<const HAS_THREAT: bool>(
         let ca = vminq_s16(vmaxq_s16(a, zero), qa);
         let cb = vminq_s16(vmaxq_s16(b, zero), qa);
         let prod = vmulq_s16(ca, cb);
-        vst1_u8(out.add(i), vshrn_n_u16::<9>(vreinterpretq_u16_s16(prod)));
+        vst1_u8(out.add(i), vshr_n_u8::<1>(vshrn_n_u16::<8>(vreinterpretq_u16_s16(prod))));
         i += 8;
     }
     while i < pw {
