@@ -182,6 +182,8 @@ tunables!(
     // interact with the LMR history terms — retune the pair together.
     (FUT_BASE, 88, 0, 200, 9.0, true),
     (FUT_PER_DEPTH, 96, 40, 250, 10.5, true),
+    // Main-history units per cp of quiet futility margin.
+    (FUT_HIST_DIV, 128, 32, 512, 16.0, false),
     // Strong-history exemption for quiet futility: a quiet whose main history
     // exceeds this is never futility-pruned. It was the hardcoded literal 12000
     // sitting inside the gate at search.rs while every other term around it was
@@ -627,6 +629,8 @@ tunables!(
     //
     // TRIPLE extension is intentionally NOT part of this shape — it has been
     // tested for Coda's regime and the signal was not there.
+    // Singular margin below the TT score, in % of a cp per ply of depth.
+    (SE_MARGIN_PCT, 100, 25, 400, 20.0, false),
     (DEXT_MARGIN_PV, 170, 50, 400, 15.0, false),
     (DEXT_MARGIN_QUIET, 17, 0, 100, 4.0, false),
     (DEXT_MARGIN_CORR, 17, 0, 64, 3.0, true),
@@ -731,6 +735,18 @@ tunables!(
     // before alpha is raised). Default 10 = +1.0 ply (LMR_SCALE centi-ply) per
     // prior alpha-raise.
     (LMR_ALPHA_RAISE_10X, 10, 0, 40, 5.0, false),
+    // One-ply steps of the quiet LMR battery, in centi-ply. Each was a literal
+    // LMR_SCALE, so no tune could rebalance them against the table, the history
+    // term or quiet futility. Defaults are that same one ply; 0 disables a step.
+    // PV implies tt_pv, so a PV node gets both of those reliefs.
+    (LMR_PV_CENTI, 100, 0, 300, 20.0, false),
+    (LMR_NO_TT_CENTI, 100, 0, 300, 20.0, false),
+    (LMR_IMPROVING_CENTI, 100, 0, 300, 20.0, false),
+    (LMR_TT_NOISY_CENTI, 100, 0, 300, 20.0, false),
+    (LMR_FEW_PIECES_CENTI, 100, 0, 300, 20.0, false),
+    (LMR_PAWN_ATTACKED_CENTI, 100, 0, 300, 20.0, false),
+    (LMR_CHECK_CENTI, 100, 0, 300, 20.0, false),
+    (LMR_TTPV_CENTI, 100, 0, 300, 20.0, false),
     (FUT_THREATS_MARGIN, 35, 0, 200, 10.0, true),
     // Learned eval change of quiet moves (`History::eval_gain`). Futility
     // counts this percentage of the expected change; ordering adds this many
@@ -6922,7 +6938,7 @@ fn negamax(
                         && lmr_d <= tp(&FUT_LMR_DEPTH)
                     {
                         let main_hist = info.history.main_score(from, to, enemy_attacks);
-                        let hist_adj = main_hist / 128;
+                        let hist_adj = main_hist / tp(&FUT_HIST_DIV);
                         let threats_adj = any_threat_count * tp(&FUT_THREATS_MARGIN);
                         let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d * tp(&FUT_PER_DEPTH));
                         let gain_adj = info.history.eval_gain[go_piece(board.piece_at(from))][to as usize] as i32
@@ -6997,7 +7013,7 @@ fn negamax(
 
             // Skip SE for mate scores (margin comparison meaningless)
             if !is_decisive(tt_score_local) {
-let singular_beta = tt_score_local - depth;
+let singular_beta = tt_score_local - depth * tp(&SE_MARGIN_PCT) / 100;
                 let singular_depth = (depth - 1) / 2;
 
                 info.ply_state[ply_u].excluded_move = tt_move;
@@ -7276,7 +7292,7 @@ let singular_beta = tt_score_local - depth;
             if reduction >= LMR_SCALE {
                 // Reduce less at PV nodes where accuracy matters most
                 if beta - alpha > 1 {
-                    reduction -= LMR_SCALE;
+                    reduction -= tp(&LMR_PV_CENTI);
                 }
 
                 // Reduce more at expected cut nodes. A flat +1 at every non-PV
@@ -7288,7 +7304,7 @@ let singular_beta = tt_score_local - depth;
                 // all-nodes the smaller LMR_ALLNODE_BUMP.
                 if !is_pv {
                     reduction += if cut_node {
-                        tp(&LMR_CUTNODE_BUMP_CENTI) + ((tt_move == NO_MOVE) as i32) * LMR_SCALE
+                        tp(&LMR_CUTNODE_BUMP_CENTI) + ((tt_move == NO_MOVE) as i32) * tp(&LMR_NO_TT_CENTI)
                     } else {
                         tp(&LMR_ALLNODE_BUMP_CENTI)
                     };
@@ -7304,7 +7320,7 @@ let singular_beta = tt_score_local - depth;
 
                 // Reduce less when the position is improving
                 if improving {
-                    reduction -= LMR_SCALE;
+                    reduction -= tp(&LMR_IMPROVING_CENTI);
                 }
 
                 // Evasions are eligible for LMR, but retain the same one-ply
@@ -7318,7 +7334,7 @@ let singular_beta = tt_score_local - depth;
 
                 // Reduce more when TT move is a capture
                 if tt_move_noisy {
-                    reduction += LMR_SCALE;
+                    reduction += tp(&LMR_TT_NOISY_CENTI);
                 }
 
                 // Reduce more when opponent has few non-pawn pieces (simpler position)
@@ -7326,7 +7342,7 @@ let singular_beta = tt_score_local - depth;
                 let opp_non_pawn = board.colors[board.side_to_move as usize]
                     & !(board.pieces[PAWN as usize] | board.pieces[KING as usize]);
                 if popcount(opp_non_pawn) < 3 {
-                    reduction += LMR_SCALE;
+                    reduction += tp(&LMR_FEW_PIECES_CENTI);
                 }
 
                 // Reduce less when moving a piece away from a pawn-attacked square.
@@ -7334,18 +7350,18 @@ let singular_beta = tt_score_local - depth;
                 // against enemy pawn attacks and silently widened to every enemy
                 // attack when `enemy_attacks` was broadened for history indexing.
                 if enemy_pawn_attacks & (1u64 << from) != 0 {
-                    reduction -= LMR_SCALE;
+                    reduction -= tp(&LMR_PAWN_ATTACKED_CENTI);
                 }
 
                 // Reduce less when move gives check (Obsidian/Alexandria/Berserk pattern)
                 if gives_check {
-                    reduction -= LMR_SCALE;
+                    reduction -= tp(&LMR_CHECK_CENTI);
                 }
 
                 // Reduce less when position was previously a PV node (Alexandria/Obsidian/Seer pattern).
                 // Sticky: once a position is searched as PV, tt_pv stays set even at non-PV nodes.
                 if tt_pv {
-                    reduction -= LMR_SCALE;
+                    reduction -= tp(&LMR_TTPV_CENTI);
                 }
 
                 // LMR correction: TT bound already below alpha.
