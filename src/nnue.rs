@@ -2804,23 +2804,26 @@ unsafe fn neon_pairwise_pack(acc: &[i16], out: *mut u8, pw: usize) {
 }
 
 /// Pairwise pack with optional fused threat combine (NEON mirror of simd_pairwise_pack_fused).
-/// Threat combine uses saturating adds (VQADD) to match the scalar
-/// i32-add-then-clamp semantics for all inputs — see simd_pairwise_pack_impl.
-/// If threat is non-null, adds threat[i] to acc[i] (and threat[pw+i] to acc[pw+i]) before the
-/// [0, QA] clamp. Required for v9 nets with threat inputs — without it, threat contributions
-/// are silently dropped on aarch64.
+/// Compile-time specialized on `HAS_THREAT` and uses `vshrn_n_u16::<8>` +
+/// `vshrn_high_n_u16::<8>` + `vshrq_n_u8::<1>` (3 ops instead of 5: `prod <= 65025`,
+/// so `prod >> 8 <= 254 <= 255` narrows losslessly before the final `>> 1`).
 #[cfg(target_arch = "aarch64")]
-unsafe fn neon_pairwise_pack_fused(acc: &[i16], threat: *const i16, out: *mut u8, pw: usize) {
+#[inline(always)]
+unsafe fn neon_pairwise_pack_impl<const HAS_THREAT: bool>(
+    acc: &[i16],
+    threat: *const i16,
+    out: *mut u8,
+    pw: usize,
+) {
     let zero = vdupq_n_s16(0);
     let qa = vdupq_n_s16(QA as i16);
-    let has_threat = !threat.is_null();
     let mut i = 0;
     while i + 16 <= pw {
         let mut a0 = vld1q_s16(acc.as_ptr().add(i));
         let mut b0 = vld1q_s16(acc.as_ptr().add(pw + i));
         let mut a1 = vld1q_s16(acc.as_ptr().add(i + 8));
         let mut b1 = vld1q_s16(acc.as_ptr().add(pw + i + 8));
-        if has_threat {
+        if HAS_THREAT {
             a0 = vqaddq_s16(a0, vld1q_s16(threat.add(i)));
             b0 = vqaddq_s16(b0, vld1q_s16(threat.add(pw + i)));
             a1 = vqaddq_s16(a1, vld1q_s16(threat.add(i + 8)));
@@ -2832,36 +2835,42 @@ unsafe fn neon_pairwise_pack_fused(acc: &[i16], threat: *const i16, out: *mut u8
         let cb1 = vminq_s16(vmaxq_s16(b1, zero), qa);
         let prod0 = vmulq_s16(ca0, cb0);
         let prod1 = vmulq_s16(ca1, cb1);
-        let d0 = vreinterpretq_s16_u16(vshrq_n_u16::<9>(vreinterpretq_u16_s16(prod0)));
-        let d1 = vreinterpretq_s16_u16(vshrq_n_u16::<9>(vreinterpretq_u16_s16(prod1)));
-        let lo = vqmovun_s16(d0);
-        let hi = vqmovun_s16(d1);
-        vst1q_u8(out.add(i), vcombine_u8(lo, hi));
+        let lo = vshrn_n_u16::<8>(vreinterpretq_u16_s16(prod0));
+        let packed = vshrq_n_u8::<1>(vshrn_high_n_u16::<8>(lo, vreinterpretq_u16_s16(prod1)));
+        vst1q_u8(out.add(i), packed);
         i += 16;
     }
     while i + 8 <= pw {
         let mut a = vld1q_s16(acc.as_ptr().add(i));
         let mut b = vld1q_s16(acc.as_ptr().add(pw + i));
-        if has_threat {
+        if HAS_THREAT {
             a = vqaddq_s16(a, vld1q_s16(threat.add(i)));
             b = vqaddq_s16(b, vld1q_s16(threat.add(pw + i)));
         }
         let ca = vminq_s16(vmaxq_s16(a, zero), qa);
         let cb = vminq_s16(vmaxq_s16(b, zero), qa);
         let prod = vmulq_s16(ca, cb);
-        let d = vreinterpretq_s16_u16(vshrq_n_u16::<9>(vreinterpretq_u16_s16(prod)));
-        vst1_u8(out.add(i), vqmovun_s16(d));
+        vst1_u8(out.add(i), vshr_n_u8::<1>(vshrn_n_u16::<8>(vreinterpretq_u16_s16(prod))));
         i += 8;
     }
     while i < pw {
         let mut a = acc[i] as i32;
         let mut b = acc[pw + i] as i32;
-        if has_threat {
+        if HAS_THREAT {
             a += *threat.add(i) as i32;
             b += *threat.add(pw + i) as i32;
         }
         out.add(i).write(((a.clamp(0, 255) * b.clamp(0, 255)) >> FT_SHIFT) as u8);
         i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn neon_pairwise_pack_fused(acc: &[i16], threat: *const i16, out: *mut u8, pw: usize) {
+    if !threat.is_null() {
+        neon_pairwise_pack_impl::<true>(acc, threat, out, pw);
+    } else {
+        neon_pairwise_pack_impl::<false>(acc, threat, out, pw);
     }
 }
 
@@ -3306,6 +3315,10 @@ pub enum L1Kernel {
     DenseAvx2,
     /// AVX2 row-major 4-neuron dots.
     RowMajorAvx2,
+    /// ARMv8.2 column-major dense indexed-SDOT (L1=16, 2-way interleaved).
+    DenseNeonDotprod,
+    /// ARMv8.2 column-major dense indexed-SDOT (L1=32).
+    DenseNeonDotprodL1_32,
     /// NEON i8mm (USDOT) row-major 4-neuron dots (u8×i8 fused, no fixup).
     NeonI8mmX4,
     /// NEON dotprod (SDOT) row-major 4-neuron dots (sign-corrected u8×i8).
@@ -3394,6 +3407,16 @@ fn select_l1_kernel(
     }
     #[cfg(target_arch = "aarch64")]
     {
+        // Column-major indexed-SDOT reads stm_pw/ntm_pw once, interleaves
+        // accumulators to hide Neoverse-V2's 3-cycle SDOT latency, needs no
+        // 128*sum(w) fixup (pairwise outputs are <= 127), and needs no
+        // horizontal reductions — beating both row-major i8mm and dotprod.
+        if has_dotprod && col_ok && l1 == 16 && pw.is_multiple_of(16) {
+            return L1Kernel::DenseNeonDotprod;
+        }
+        if has_dotprod && col_ok && l1 == 32 && pw.is_multiple_of(16) {
+            return L1Kernel::DenseNeonDotprodL1_32;
+        }
         if has_neon && pw.is_multiple_of(16) && have_8t {
             // i8mm (USDOT, no fixup) > dotprod (SDOT + fixup) > vmlal.
             if has_i8mm {
@@ -4385,8 +4408,8 @@ impl NNUENet {
 
         // For bucketed nets: only compute neurons for this bucket
         let l1_off = if self.bucketed_hidden { bucket * l1_pb } else { 0 };
-        // Only the x86 sparse L1 kernels read this; other targets use the dense path.
-        #[cfg(target_arch = "x86_64")]
+        // Both x86_64 and aarch64 column-major kernels consume l1_weights_sparse.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let l1_sparse = &self.l1_weights_sparse[bucket * self.sparse_bucket_stride..];
         let l1 = if self.bucketed_hidden { l1_pb } else { l1_total };
 
@@ -4457,11 +4480,11 @@ impl NNUENet {
         {
             unsafe {
                 if has_threats {
-                    neon_pairwise_pack_fused(stm_acc, stm_threat.as_ptr(), stm_pw_ptr, pw);
-                    neon_pairwise_pack_fused(ntm_acc, ntm_threat.as_ptr(), ntm_pw_ptr, pw);
+                    neon_pairwise_pack_impl::<true>(stm_acc, stm_threat.as_ptr(), stm_pw_ptr, pw);
+                    neon_pairwise_pack_impl::<true>(ntm_acc, ntm_threat.as_ptr(), ntm_pw_ptr, pw);
                 } else {
-                    neon_pairwise_pack_fused(stm_acc, std::ptr::null(), stm_pw_ptr, pw);
-                    neon_pairwise_pack_fused(ntm_acc, std::ptr::null(), ntm_pw_ptr, pw);
+                    neon_pairwise_pack_impl::<false>(stm_acc, std::ptr::null(), stm_pw_ptr, pw);
+                    neon_pairwise_pack_impl::<false>(ntm_acc, std::ptr::null(), ntm_pw_ptr, pw);
                 }
             }
         }
@@ -4789,6 +4812,28 @@ impl NNUENet {
                         hidden32[i] += simd_l1_int8_dot(&ntm_pw[..pw], ntm_w, pw);
                     }
                     i += 1;
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            L1Kernel::DenseNeonDotprod => {
+                unsafe {
+                    crate::sparse_l1::dense_l1_neon_dotprod(
+                        &stm_pw[..pw], &ntm_pw[..pw], pw,
+                        l1_sparse,
+                        &self.l1_biases[l1_off..l1_off + 16],
+                        pw_scale, hidden32_ptr,
+                    );
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            L1Kernel::DenseNeonDotprodL1_32 => {
+                unsafe {
+                    crate::sparse_l1::dense_l1_neon_dotprod_l1_32(
+                        &stm_pw[..pw], &ntm_pw[..pw], pw,
+                        l1_sparse,
+                        &self.l1_biases[l1_off..l1_off + 32],
+                        pw_scale, hidden32_ptr,
+                    );
                 }
             }
             #[cfg(target_arch = "aarch64")]
