@@ -732,6 +732,14 @@ tunables!(
     // prior alpha-raise.
     (LMR_ALPHA_RAISE_10X, 10, 0, 40, 5.0, false),
     (FUT_THREATS_MARGIN, 35, 0, 200, 10.0, true),
+    // Learned eval change of quiet moves (`History::eval_gain`). Futility
+    // counts this percentage of the expected change; ordering adds this many
+    // history units per cp. Both run to 0 so SPSA can disable either use.
+    // Ordering seed: over the bench, scored quiets spread by 88 cp in this
+    // table and by ~2650 units in main history, so 30 weighs the two equally.
+    // Futility seed: neutral, half of the expected change.
+    (FUT_GAIN_PCT, 50, 0, 200, 12.0, false),
+    (QUIET_GAIN_MULT, 30, 0, 200, 10.0, false),
     // Continuation-history weight in quiet move ordering. Range runs to 0 so
     // SPSA can disable the term entirely rather than pinning at a floor.
     (CONT_HIST_MULT_10X, 20, 0, 80, 15.0, true),
@@ -2317,6 +2325,8 @@ impl SearchInfo {
     pub fn dirty_persistent_histories_for_test(&mut self) {
         self.history.main[1][0][2][3] = 123;
         self.history.capture[1][4][2] = -45;
+        self.history.eval_gain[1][4] = 55;
+        self.history.eval_gain_mean = -66;
         self.cont.t[1][4][2][5].store(67, Ordering::Relaxed);
         self.pawn_hist[3][1][7] = 89;
         self.corr.pawn[WHITE as usize][5].store(101, Ordering::Relaxed);
@@ -2343,6 +2353,8 @@ impl SearchInfo {
                 }
             }
         }
+        assert!(self.history.eval_gain.iter().flatten().all(|&v| v == 0), "eval gain was not cleared");
+        assert_eq!(self.history.eval_gain_mean, 0, "eval gain mean was not cleared");
         self.cont.assert_clear_for_test();
         for a in self.pawn_hist.iter() {
             for b in a.iter() {
@@ -6160,6 +6172,21 @@ fn negamax(
         if ply_u < MAX_PLY {
             info.ply_state[ply_u].static_eval = static_eval;
         }
+        // Teach the eval-gain table what the quiet move that led here did to
+        // its mover's static eval. Skipped on a singular verification search,
+        // which revisits a node that has already been counted.
+        if ply_u >= 1 && ply_u < MAX_PLY
+            && info.ply_state[ply_u].excluded_move == NO_MOVE
+            && info.ply_state[ply_u - 1].static_eval > -INFINITY
+        {
+            if let Some(undo) = board.undo_stack.last() {
+                if undo.mv != NO_MOVE && undo.captured == NO_PIECE_TYPE && move_flags(undo.mv) == FLAG_NONE {
+                    let to = move_to(undo.mv);
+                    let gain = -static_eval - info.ply_state[ply_u - 1].static_eval;
+                    info.history.update_eval_gain(go_piece(board.piece_at(to)), to, gain);
+                }
+            }
+        }
         if ply >= 2 && ply_u >= 2 {
             let prev2 = info.ply_state[ply_u - 2].static_eval;
             if prev2 > -INFINITY + 1 {
@@ -6898,7 +6925,10 @@ fn negamax(
                         let hist_adj = main_hist / 128;
                         let threats_adj = any_threat_count * tp(&FUT_THREATS_MARGIN);
                         let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d * tp(&FUT_PER_DEPTH));
-                        let futility_value = static_eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH) + hist_adj + threats_adj - mc_adj;
+                        let gain_adj = info.history.eval_gain[go_piece(board.piece_at(from))][to as usize] as i32
+                            * tp(&FUT_GAIN_PCT) / 1600;
+                        let futility_value = static_eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH)
+                            + hist_adj + threats_adj + gain_adj - mc_adj;
                         if futility_value <= alpha && main_hist < tp(&FUT_HIST_EXEMPT) && !board.gives_direct_check(mv) {
                             trace_gate!(info, board.hash, ply, mv, "futility", depth, move_count);
                             info.stats.futility_prunes += 1;

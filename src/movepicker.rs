@@ -71,6 +71,14 @@ pub struct History {
     /// captured_type uses 0-6 scheme (0=empty, 1=pawn, ..., 6=king).
     /// int16 values (i32 causes different gravity behavior).
     pub capture: [[[i16; 7]; 64]; CONT_PLANES],
+    /// Expected static-eval change of a quiet move: [piece 0-11][to], in
+    /// 1/16 cp, relative to `eval_gain_mean`. Trained from the evals the search
+    /// computes anyway, so a quiet is rated before it has ever failed or cut.
+    pub eval_gain: [[i16; 64]; CONT_PLANES],
+    /// Running mean of that change over all quiets, in 1/1024 cp. Entries are
+    /// deviations from it, so an untrained entry (0) means "average move" and
+    /// the net's tempo bias drops out.
+    pub eval_gain_mean: i32,
 }
 
 /// All-zero stand-ins for a continuation plane / pawn-history row that does
@@ -119,6 +127,8 @@ impl History {
     pub fn clear(&mut self) {
         self.main = [[[[0; 64]; 64]; 2]; 2];
         self.capture = [[[0i16; 7]; 64]; CONT_PLANES];
+        self.eval_gain = [[0; 64]; CONT_PLANES];
+        self.eval_gain_mean = 0;
     }
 
     /// Copy all table contents from `src`. Used to seed Lazy SMP
@@ -129,6 +139,21 @@ impl History {
     pub fn copy_from(&mut self, src: &History) {
         self.main = src.main;
         self.capture = src.capture;
+        self.eval_gain = src.eval_gain;
+        self.eval_gain_mean = src.eval_gain_mean;
+    }
+
+    /// Learn from a quiet move that changed the mover's static eval by `gain`
+    /// cp. The clamp keeps one tactical swing from dominating the mean and
+    /// keeps every entry inside i16 (|deviation| <= 800 cp = 12800 units).
+    #[inline]
+    pub fn update_eval_gain(&mut self, piece: usize, to: u8, gain: i32) {
+        let gain = gain.clamp(-400, 400);
+        let deviation = gain - (self.eval_gain_mean >> 10);
+        self.eval_gain_mean += deviation;
+        let entry = &mut self.eval_gain[piece][to as usize];
+        let v = *entry as i32;
+        *entry = (v + (deviation * 16 - v) / 8) as i16;
     }
 
     /// Age all history tables by multiplying by factor/divisor (e.g. 4/5 = 0.80).
@@ -650,6 +675,7 @@ impl MovePicker {
         let escape_bonus_by_pt: [i32; 8] = [
             0, escape_bonus_minor, escape_bonus_minor, escape_bonus_r, escape_bonus_q, 0, 0, 0,
         ];
+        let gain_weight = crate::search::QUIET_GAIN_MULT.load(Ordering::Relaxed);
         let quiet_check_bonus = crate::search::QUIET_CHECK_BONUS.load(Ordering::Relaxed);
         let quiet_check_see_margin = crate::search::QUIET_CHECK_SEE_MARGIN.load(Ordering::Relaxed);
         let kf_bonus = crate::search::KNIGHT_FORK_BONUS.load(Ordering::Relaxed);
@@ -769,6 +795,9 @@ impl MovePicker {
 
             // Pawn history (weight tunable via PAWN_HIST_MULT_10X)
             score += pw * pawn_plane[gp][to as usize] as i32;
+
+            // Expected eval change of the move (1/16 cp units).
+            score += history.eval_gain[gp][to as usize] as i32 * gain_weight / 16;
 
             // Null-move threat: bonus for escaping the threatened square
             if threat_sq >= 0 && from as i32 == threat_sq {
@@ -2142,5 +2171,37 @@ mod ep_pseudo_legal_tests {
         // Control: the well-formed EP is still accepted.
         let b = Board::from_fen("4k3/8/8/Pp6/8/8/8/4K3 w - b6 0 1");
         assert!(is_pseudo_legal(&b, a5b6), "well-formed EP rejected");
+    }
+}
+
+#[cfg(test)]
+mod eval_gain_tests {
+    use super::*;
+
+    #[test]
+    fn eval_gain_is_relative_to_the_mean_and_bounded() {
+        let mut h = History::boxed_zeroed();
+        // Two moves, one 100 cp better than the other: the mean settles halfway
+        // and the entries on either side of it.
+        for _ in 0..20_000 {
+            h.update_eval_gain(1, 10, 40);
+            h.update_eval_gain(2, 20, -60);
+        }
+        assert!(((h.eval_gain_mean >> 10) + 10).abs() <= 1);
+        assert!((h.eval_gain[1][10] as i32 - 50 * 16).abs() <= 32);
+        assert!((h.eval_gain[2][20] as i32 + 50 * 16).abs() <= 32);
+
+        // Extreme swings stay inside i16 whichever way the mean leans.
+        for _ in 0..20_000 { h.update_eval_gain(3, 30, -30_000); }
+        let mut peak = 0;
+        for _ in 0..100 {
+            h.update_eval_gain(3, 30, 30_000);
+            assert!(h.eval_gain[3][30] >= 0);
+            peak = peak.max(h.eval_gain[3][30] as i32);
+        }
+        assert!((12_000..=12_800).contains(&peak), "peak {peak}");
+
+        h.clear();
+        assert_eq!((h.eval_gain[3][30], h.eval_gain_mean), (0, 0));
     }
 }
