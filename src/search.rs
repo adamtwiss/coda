@@ -832,11 +832,14 @@ tunables!(
     // gradient noise — exclude it from full sweeps if it destabilises
     // neighbours.
     (SEE_MATERIAL_SCALE, 213, 30, 300, 13.5, false),
-    // Endgame eval-scaling base: eval *= (MAT_SCALE_BASE + non_pawn_material) / 32768.
-    // Lower base = more aggressive damp of the net's output in low-material
-    // endgames — the lever against the net over-rating simplified positions.
-    // Non-core / experimental.
-    (MAT_SCALE_BASE, 22104, 14000, 30000, 1000.0, false),
+    // Drawishness of small edges as the board empties, see `scale_by_men`.
+    // Fitted to the results of 20,029 Coda self-play games (OB #4689, 240k
+    // quiet positions, scored by net F0069DCC): logistic regression of the
+    // result on the net score gives 2.4% per man off the board, half of it
+    // gone at a score of 240. Defaults are the fit. PER_MAN is in 1/1000 and
+    // must stay below 1000/30, where the scale would change sign.
+    (MEN_SCALE_PER_MAN, 24, 0, 33, 2.0, false),
+    (MEN_SCALE_FADE, 240, 50, 1000, 30.0, false),
 );
 
 // Demoted loose knobs: cross-tune analysis found SPSA drift dominating signal
@@ -1032,16 +1035,24 @@ pub fn tp10(param: &AtomicI32) -> i32 {
     round10(param.load(Ordering::Relaxed))
 }
 
-/// Non-pawn material on the board, both colours, in the eval material-scaling
-/// units: N=B=422, R=642, Q=1015. The full starting set is
-/// 2·(2·422 + 2·422 + 2·642 + 1015) = 7974.
-#[inline(always)]
-pub fn phase_material(board: &Board) -> i32 {
-    let knights = popcount(board.pieces[KNIGHT as usize]) as i32 * 422;
-    let bishops = popcount(board.pieces[BISHOP as usize]) as i32 * 422;
-    let rooks = popcount(board.pieces[ROOK as usize]) as i32 * 642;
-    let queens = popcount(board.pieces[QUEEN as usize]) as i32 * 1015;
-    knights + bishops + rooks + queens
+/// Shrink small scores as men come off the board.
+///
+/// In Coda's own games a small edge is worth much less with few men left,
+/// because those games are drawn, while a large edge wins as often as it does
+/// on a full board. So the reduction grows with the men missing and fades out
+/// as the score grows:
+///
+///   score * (1 - PER_MAN/1000 * missing / (1 + (score/FADE)^2))
+///
+/// Increasing in `score` for every men count, so it never reorders two scores
+/// of positions with the same number of men.
+#[inline]
+fn scale_by_men(score: i32, board: &Board) -> i32 {
+    let missing = (32 - popcount(board.occupied()) as i64).max(0);
+    let fade_sq = (tp(&MEN_SCALE_FADE) as i64).pow(2);
+    let s = score as i64;
+    let cut = s * missing * tp(&MEN_SCALE_PER_MAN) as i64 * fade_sq / (1000 * (fade_sq + s * s));
+    (s - cut) as i32
 }
 
 /// Pieces on the board other than kings and pawns, both colours.
@@ -2342,7 +2353,7 @@ impl SearchInfo {
 
     /// Evaluate using NNUE. A net is required to run — shipped/bench builds
     /// always embed one, so the no-net branch below is never hit in practice.
-    /// The eval as SEARCH sees it: net output, material scaling, and the
+    /// The eval as SEARCH sees it: net output, scaling by men, and the
     /// saturation tiebreak. `pub(crate)` so the UCI `eval` command reports
     /// this same number instead of re-deriving a raw net output that drifts
     /// every time a term is added here.
@@ -2514,14 +2525,8 @@ impl SearchInfo {
             panic!("no NNUE net loaded — an NNUE net is required to evaluate; \
                     build with `make` to embed a net or pass `--nnue <file>`");
         };
-        // Material scaling: dampen eval in low-material endgames (SF/Stormphrax/
-        // Halogen pattern — non-pawn material only). Pawn-up endgames
-        // shouldn't get dampened toward zero; pawns retain decisive value at
-        // low non-pawn material counts.
-        // Weights and definition live in `phase_material`.
-        let material = phase_material(board);
-        // `eval()` now returns the halfmove-INDEPENDENT score (material
-        // scaling only). 50-move scaling is applied at every consumption
+        // `eval()` now returns the halfmove-INDEPENDENT score (scaled by
+        // men on the board only). 50-move scaling is applied at every consumption
         // site (via `apply_halfmove_scale`) using the *current* halfmove.
         //
         // Rationale: TT stores the static eval and gets probed again at
@@ -2532,7 +2537,7 @@ impl SearchInfo {
         // formula) that bakes in gross errors and wipes out the correction —
         // worth about -8 Elo. The fix is structural: keep TT storage
         // halfmove-independent, and apply the scale freshly on read.
-        let mut final_score = score * (tp(&MAT_SCALE_BASE) + material) / 32 / 1024;
+        let mut final_score = scale_by_men(score, board);
 
         // Signed material balance in SEE units, white-positive. Shared by the
         // saturation tiebreak below and the dispatch instrumentation.
@@ -10544,5 +10549,24 @@ mod tests {
 
         // Miss is rejected.
         assert!(!tt_has_search_bound(&TTEntry::miss()));
+    }
+}
+
+#[cfg(test)]
+mod scale_by_men_tests {
+    use super::*;
+
+    #[test]
+    fn full_board_is_unscaled_and_order_is_kept() {
+        crate::init();
+        let start = Board::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        let bare = Board::from_fen("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1");
+        for s in -4000..4000 {
+            assert_eq!(scale_by_men(s, &start), s);
+            assert_eq!(scale_by_men(-s, &bare), -scale_by_men(s, &bare));
+            assert!(scale_by_men(s, &bare) <= scale_by_men(s + 1, &bare));
+        }
+        assert!(scale_by_men(50, &bare) < 25);
+        assert!(scale_by_men(2000, &bare) > 1950);
     }
 }

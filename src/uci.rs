@@ -1571,11 +1571,11 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 }
                 info.threat_stack.invalidate();
                 // Report what SEARCH sees, by going through the same function
-                // search does: net output + material scaling + the saturation
+                // search does: net output + scaling by men + the saturation
                 // tiebreak. This used to call `evaluate_nnue` directly, which
                 // reported the bare net output and so silently drifted from the
                 // search's view every time `SearchInfo::eval` gained a term —
-                // it was already missing MAT_SCALE_BASE before the tiebreak was
+                // it was already missing the material scaling before the tiebreak was
                 // added. `eval verbose` still dumps the raw net output.
                 //
                 // Halfmove scaling is deliberately absent: `SearchInfo::eval`
