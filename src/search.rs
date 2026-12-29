@@ -7431,11 +7431,25 @@ let singular_beta = tt_score_local - depth;
                         ev
                     };
                     let child_scaled = apply_halfmove_scale(child_raw, board.halfmove);
-                    let child_eval = if FEAT_CORRECTION.load(Ordering::Relaxed) {
+                    let mut child_eval = if FEAT_CORRECTION.load(Ordering::Relaxed) {
                         corrected_eval(info, board, child_scaled, ply_u + 1)
                     } else {
                         child_scaled
                     };
+                    // A stored search bound that contradicts the static eval
+                    // knows more about this move than the eval does: take the
+                    // bound when it says the child is better or worse than that.
+                    if tt_has_search_bound(&child_tt) {
+                        let child_score = score_from_tt(child_tt.score, ply + 1, board.halfmove);
+                        let contradicts = match child_tt.flag {
+                            TT_FLAG_LOWER => child_score > child_eval,
+                            TT_FLAG_UPPER => child_score < child_eval,
+                            _ => true,
+                        };
+                        if contradicts && !crate::tt::is_decisive(child_score) {
+                            child_eval = child_score;
+                        }
+                    }
                     // Shortfall of the move's resulting position below alpha,
                     // from this node's side: positive = looks bad, reduce more.
                     let shortfall = alpha + child_eval;
