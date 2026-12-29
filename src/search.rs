@@ -6897,6 +6897,12 @@ fn negamax(
                         if static_eval > -INFINITY && alpha - static_eval >= lmp_margin {
                             lmp_limit = (lmp_limit * tp(&LMP_MARGIN_PCT) / 100).max(1);
                         }
+                        // The replies here keep failing high (the same test LMR
+                        // uses), so later quiets are unlikely to escape either.
+                        // Tightens by the share the margin test above uses.
+                        if info.ply_state[ply_u + 1].cutoff_count > 2 {
+                            lmp_limit = (lmp_limit * tp(&LMP_MARGIN_PCT) / 100).max(1);
+                        }
                         if move_count > lmp_limit && (depth >= 4 || !board.gives_direct_check(mv)) {
                             trace_gate!(info, board.hash, ply, mv, "lmp", depth, move_count);
                             info.stats.lmp_prunes += 1;
