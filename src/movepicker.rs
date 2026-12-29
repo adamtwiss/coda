@@ -79,6 +79,13 @@ pub struct History {
     /// deviations from it, so an untrained entry (0) means "average move" and
     /// the net's tempo bias drops out.
     pub eval_gain_mean: i32,
+    /// The same for captures, on top of what the victim is worth:
+    /// [piece 0-11][to][captured_type 0-6], in 1/16 cp, relative to
+    /// `capture_gain_mean`. Tells a capture that keeps its material from one
+    /// the eval already sees being answered.
+    pub capture_gain: [[[i16; 7]; 64]; CONT_PLANES],
+    /// Running mean of (eval change - victim value) over captures, 1/1024 cp.
+    pub capture_gain_mean: i32,
 }
 
 /// All-zero stand-ins for a continuation plane / pawn-history row that does
@@ -129,6 +136,8 @@ impl History {
         self.capture = [[[0i16; 7]; 64]; CONT_PLANES];
         self.eval_gain = [[0; 64]; CONT_PLANES];
         self.eval_gain_mean = 0;
+        self.capture_gain = [[[0; 7]; 64]; CONT_PLANES];
+        self.capture_gain_mean = 0;
     }
 
     /// Copy all table contents from `src`. Used to seed Lazy SMP
@@ -141,6 +150,8 @@ impl History {
         self.capture = src.capture;
         self.eval_gain = src.eval_gain;
         self.eval_gain_mean = src.eval_gain_mean;
+        self.capture_gain = src.capture_gain;
+        self.capture_gain_mean = src.capture_gain_mean;
     }
 
     /// Learn from a quiet move that changed the mover's static eval by `gain`
@@ -148,10 +159,21 @@ impl History {
     /// keeps every entry inside i16 (|deviation| <= 800 cp = 12800 units).
     #[inline]
     pub fn update_eval_gain(&mut self, piece: usize, to: u8, gain: i32) {
+        Self::learn_gain(&mut self.eval_gain[piece][to as usize], &mut self.eval_gain_mean, gain);
+    }
+
+    /// Learn from a capture that changed the mover's static eval by `gain` cp
+    /// more than its victim's value (`victim_eval_value`).
+    #[inline]
+    pub fn update_capture_gain(&mut self, piece: usize, to: u8, victim: usize, gain: i32) {
+        Self::learn_gain(&mut self.capture_gain[piece][to as usize][victim], &mut self.capture_gain_mean, gain);
+    }
+
+    #[inline]
+    fn learn_gain(entry: &mut i16, mean: &mut i32, gain: i32) {
         let gain = gain.clamp(-400, 400);
-        let deviation = gain - (self.eval_gain_mean >> 10);
-        self.eval_gain_mean += deviation;
-        let entry = &mut self.eval_gain[piece][to as usize];
+        let deviation = gain - (*mean >> 10);
+        *mean += deviation;
         let v = *entry as i32;
         *entry = (v + (deviation * 16 - v) / 8) as i16;
     }
@@ -598,7 +620,7 @@ impl MovePicker {
                 continue;
             }
             let capt_hist = capt_hist_score_static(board, history, m);
-            let cap_score = mvv_lva(board, m) + capt_hist;
+            let cap_score = mvv_lva(board, m) + capt_hist + capture_gain_score(board, history, m);
             let see_threshold = -capt_hist * see_hist_scale / MAX_HISTORY;
             if !see_ge_cached(board, m, see_threshold, see_pins) {
                 if bad_len < 256 {
@@ -1011,6 +1033,7 @@ impl MovePicker {
                 // has to dominate the mvv+captHist range, which still orders
                 // moves within the band.
                 (1 << 20) + mvv_lva(board, m) + capt_hist_score_static(board, history, m)
+                    + capture_gain_score(board, history, m)
             } else if is_promotion(m) {
                 if flags == FLAG_PROMOTE_Q {
                     9000
@@ -1135,6 +1158,32 @@ pub fn capt_hist_score_static(board: &Board, history: &History, m: Move) -> i32 
         captured_type(victim_pt)
     };
     history.capture[go_piece(piece)][to as usize][ct] as i32
+}
+
+/// What a captured piece counts for in eval units.
+#[inline]
+pub fn victim_eval_value(pt: PieceType) -> i32 {
+    see_value(pt) * crate::search::SEE_MATERIAL_SCALE.load(std::sync::atomic::Ordering::Relaxed) / 100
+}
+
+/// Learned eval change of a capture beyond its victim's value, in cp. 0 for
+/// promotions, which the table does not learn from.
+#[inline]
+pub fn capture_gain_cp(board: &Board, history: &History, m: Move) -> i32 {
+    let piece = board.piece_at(move_from(m));
+    let victim = board.captured_piece_type(m);
+    if piece == NO_PIECE || victim == NO_PIECE_TYPE || is_promotion(m) {
+        return 0;
+    }
+    history.capture_gain[go_piece(piece)][move_to(m) as usize][captured_type(victim)] as i32 / 16
+}
+
+/// `capture_gain_cp` as an ordering term. MVV pays MVV_CAP_MULT per SEE unit of
+/// victim; an expected eval cp is paid the same as an eval cp of victim.
+#[inline]
+fn capture_gain_score(board: &Board, history: &History, m: Move) -> i32 {
+    capture_gain_cp(board, history, m) * crate::search::MVV_CAP_MULT.load(std::sync::atomic::Ordering::Relaxed) * 100
+        / crate::search::SEE_MATERIAL_SCALE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// MVV-LVA score for a capture.
@@ -1406,7 +1455,7 @@ impl QsCapturePicker {
                             continue;
                         }
                         let capt_hist = capt_hist_score_static(board, history, m);
-                        let cap_score = mvv_lva(board, m) + capt_hist * 5 / 4;
+                        let cap_score = mvv_lva(board, m) + capt_hist * 5 / 4 + capture_gain_score(board, history, m);
                         self.moves.set(kept, m);
                         self.scores[kept].write(cap_score);
                         kept += 1;

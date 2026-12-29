@@ -2327,6 +2327,8 @@ impl SearchInfo {
         self.history.capture[1][4][2] = -45;
         self.history.eval_gain[1][4] = 55;
         self.history.eval_gain_mean = -66;
+        self.history.capture_gain[1][4][2] = 77;
+        self.history.capture_gain_mean = -88;
         self.cont.t[1][4][2][5].store(67, Ordering::Relaxed);
         self.pawn_hist[3][1][7] = 89;
         self.corr.pawn[WHITE as usize][5].store(101, Ordering::Relaxed);
@@ -2355,6 +2357,8 @@ impl SearchInfo {
         }
         assert!(self.history.eval_gain.iter().flatten().all(|&v| v == 0), "eval gain was not cleared");
         assert_eq!(self.history.eval_gain_mean, 0, "eval gain mean was not cleared");
+        assert!(self.history.capture_gain.iter().flatten().flatten().all(|&v| v == 0), "capture gain was not cleared");
+        assert_eq!(self.history.capture_gain_mean, 0, "capture gain mean was not cleared");
         self.cont.assert_clear_for_test();
         for a in self.pawn_hist.iter() {
             for b in a.iter() {
@@ -6184,6 +6188,11 @@ fn negamax(
                     let to = move_to(undo.mv);
                     let gain = -static_eval - info.ply_state[ply_u - 1].static_eval;
                     info.history.update_eval_gain(go_piece(board.piece_at(to)), to, gain);
+                } else if undo.mv != NO_MOVE && undo.captured != NO_PIECE_TYPE && !is_promotion(undo.mv) {
+                    let to = move_to(undo.mv);
+                    let gain = -static_eval - info.ply_state[ply_u - 1].static_eval
+                        - crate::movepicker::victim_eval_value(undo.captured);
+                    info.history.update_capture_gain(go_piece(board.piece_at(to)), to, captured_type(undo.captured), gain);
                 }
             }
         }
@@ -7139,6 +7148,7 @@ let singular_beta = tt_score_local - depth;
             && static_eval + depth * tp(&BAD_NOISY_MARGIN)
                 + see_value(captured_pt) * tp(&SEE_MATERIAL_SCALE) / 100 * tp(&BNFP_VICTIM_PCT) / 100
                 + crate::movepicker::capt_hist_score_static(board, &info.history, mv) / tp(&BNFP_CAPT_HIST_DIV).max(1)
+                + crate::movepicker::capture_gain_cp(board, &info.history, mv) * tp(&FUT_GAIN_PCT) / 100
                 <= alpha
             && !see_ge_cached(board, mv, 0, &mut see_pins)
             && !board.gives_direct_check(mv)
