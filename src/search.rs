@@ -199,16 +199,18 @@ tunables!(
     (FUT_MC_PER_MOVE, 13, 0, 40, 2.0, true),
     (SEE_QUIET_MULT, 18, 5, 80, 3.75, true),
     // Endgame endpoint of SEE_QUIET_MULT (which is the middlegame endpoint),
-    // used when PHASE_END_PIECES or fewer pieces are left. Same
+    // used in endgames as PHASE_END_PIECES defines them. Same
     // range and c_end as SEE_QUIET_MULT. Value 14 is from an SPSA run on an
     // endgame-only book (#4876; two UHO control tunes held the middlegame
     // value at ~18). Non-core.
     (SEE_QUIET_MULT_END, 14, 5, 80, 3.75, false),
     // Pieces left on the board (kings and pawns not counted, full board = 14)
     // at or below which the endgame endpoints of LMP_BASE and SEE_QUIET_MULT
-    // apply. A step, not a ramp: ramps between the endpoints were flat or lost
-    // (#4891, #4892). Default 4, a rook and a minor each: the median position
-    // of the endgame book the endpoints were tuned on (#4876). Non-core.
+    // apply, provided the queens are off. A step, not a ramp: ramps between the
+    // endpoints were flat or lost (#4891, #4892). Both conditions come from the
+    // endgame book the endpoints were tuned on (#4876): 95% of its positions
+    // have 4 pieces or fewer and only 2% have a queen, so the endpoints say
+    // nothing about queen endings. Non-core.
     (PHASE_END_PIECES, 4, 0, 14, 1.0, false),
     // Low-increment TM multiplier ceiling. The factor product
     // (stability×fail-low×forced×subtree×score-trend, up to ~13.8×) is only
@@ -448,8 +450,8 @@ tunables!(
     // `(BASE + d²·DEPTH) / (2 - improving)`. BASE dominates at shallow depth
     // and sets how many quiets survive at d=1.
     (LMP_BASE_10X, 57, 10, 150, 20.0, true),
-    // Endgame endpoint of LMP_BASE_10X (the middlegame endpoint), used when
-    // PHASE_END_PIECES or fewer pieces are left. Value 17 is from an SPSA run on an
+    // Endgame endpoint of LMP_BASE_10X (the middlegame endpoint), used in
+    // endgames as PHASE_END_PIECES defines them. Value 17 is from an SPSA run on an
     // endgame-only book (#4876; two UHO control tunes held the middlegame
     // value at 52-56); same range and c_end. Non-core.
     (LMP_BASE_END_10X, 19, 10, 150, 20.0, false),
@@ -6771,7 +6773,8 @@ fn negamax(
     // Shallow quiet-pruning knobs with an endgame value (LMP base, SEE quiet
     // multiplier), resolved once per node. Endgames want harder shallow quiet
     // pruning than middlegames; see PHASE_END_PIECES in `tunables!`.
-    let (lmp_base, see_quiet_mult) = if piece_count(board) <= tp(&PHASE_END_PIECES) {
+    let queenless = board.pieces[QUEEN as usize] == 0;
+    let (lmp_base, see_quiet_mult) = if queenless && piece_count(board) <= tp(&PHASE_END_PIECES) {
         (tp10(&LMP_BASE_END_10X), tp(&SEE_QUIET_MULT_END))
     } else {
         (tp10(&LMP_BASE_10X), tp(&SEE_QUIET_MULT))
