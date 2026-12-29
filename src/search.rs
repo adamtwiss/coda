@@ -199,24 +199,17 @@ tunables!(
     (FUT_MC_PER_MOVE, 13, 0, 40, 2.0, true),
     (SEE_QUIET_MULT, 18, 5, 80, 3.75, true),
     // Endgame endpoint of SEE_QUIET_MULT (which is the middlegame endpoint),
-    // blended on `phase_material` between PHASE_MAT_LO and PHASE_MAT_HI. Same
+    // used when PHASE_END_PIECES or fewer pieces are left. Same
     // range and c_end as SEE_QUIET_MULT. Value 14 is from an SPSA run on an
     // endgame-only book (#4876; two UHO control tunes held the middlegame
     // value at ~18). Non-core.
     (SEE_QUIET_MULT_END, 14, 5, 80, 3.75, false),
-    // Phase-blend ramp on `phase_material` (full board = 7974), shared by the
-    // LMP_BASE and SEE_QUIET_MULT endgame endpoints. At or below LO the
-    // endgame endpoint applies, at or above HI the middlegame one.
-    // HI <= LO degrades to a binary step at LO.
-    //
-    // Default: a binary step at 2600, just above 2128, the median non-pawn
-    // material of the endgame book the endpoints were tuned on (p10 = 1688,
-    // median = p90 = 2128); roughly a rook and a minor each. Three shapes were
-    // SPRT'd on UHO with the same endpoints: this step won (#4890 +1.6), a
-    // ramp 2128..4500 was flat (#4891) and a ramp from the full board lost
-    // (#4892) -- the endgame values only pay in endgame material. Non-core.
-    (PHASE_MAT_HI, 2609, 0, 7974, 400.0, false),
-    (PHASE_MAT_LO, 2640, 0, 7974, 400.0, false),
+    // Pieces left on the board (kings and pawns not counted, full board = 14)
+    // at or below which the endgame endpoints of LMP_BASE and SEE_QUIET_MULT
+    // apply. A step, not a ramp: ramps between the endpoints were flat or lost
+    // (#4891, #4892). Default 4, a rook and a minor each: the median position
+    // of the endgame book the endpoints were tuned on (#4876). Non-core.
+    (PHASE_END_PIECES, 4, 0, 14, 1.0, false),
     // Low-increment TM multiplier ceiling. The factor product
     // (stability×fail-low×forced×subtree×score-trend, up to ~13.8×) is only
     // clamped for no_inc; at increments that are SMALL RELATIVE TO THE CLOCK
@@ -455,10 +448,8 @@ tunables!(
     // `(BASE + d²·DEPTH) / (2 - improving)`. BASE dominates at shallow depth
     // and sets how many quiets survive at d=1.
     (LMP_BASE_10X, 57, 10, 150, 20.0, true),
-    // Endgame endpoint of LMP_BASE_10X (the middlegame endpoint), blended on
-    // `phase_material` via PHASE_MAT_LO/HI. The blend runs on the raw _10X
-    // values and then takes the same rounding as `tp10`, so with END == mid
-    // the result is bit-identical. Value 17 is from an SPSA run on an
+    // Endgame endpoint of LMP_BASE_10X (the middlegame endpoint), used when
+    // PHASE_END_PIECES or fewer pieces are left. Value 17 is from an SPSA run on an
     // endgame-only book (#4876; two UHO control tunes held the middlegame
     // value at 52-56); same range and c_end. Non-core.
     (LMP_BASE_END_10X, 19, 10, 150, 20.0, false),
@@ -1043,9 +1034,7 @@ pub fn tp10(param: &AtomicI32) -> i32 {
 
 /// Non-pawn material on the board, both colours, in the eval material-scaling
 /// units: N=B=422, R=642, Q=1015. The full starting set is
-/// 2·(2·422 + 2·422 + 2·642 + 1015) = 7974. Single definition shared by the
-/// eval material scaling (`MAT_SCALE_BASE`) and the phase-blended quiet
-/// pruning in negamax, so both read the same notion of game phase.
+/// 2·(2·422 + 2·422 + 2·642 + 1015) = 7974.
 #[inline(always)]
 pub fn phase_material(board: &Board) -> i32 {
     let knights = popcount(board.pieces[KNIGHT as usize]) as i32 * 422;
@@ -1055,26 +1044,11 @@ pub fn phase_material(board: &Board) -> i32 {
     knights + bishops + rooks + queens
 }
 
-/// Phase blend between a middlegame and an endgame endpoint on
-/// `phase_material`: `mid` at material >= PHASE_MAT_HI, `end` at material <=
-/// PHASE_MAT_LO, a linear integer ramp between. With HI <= LO the ramp is
-/// degenerate and it becomes a step at LO (material > LO is middlegame).
-/// When `end == mid` the result is `mid` for every material, so the blend is
-/// bench-neutral until the endgame endpoint is moved.
-#[inline]
-fn phase_blend(material: i32, mid: i32, end: i32) -> i32 {
-    let hi = tp(&PHASE_MAT_HI);
-    let lo = tp(&PHASE_MAT_LO);
-    if hi <= lo {
-        return if material > lo { mid } else { end };
-    }
-    if material >= hi {
-        mid
-    } else if material <= lo {
-        end
-    } else {
-        end + (mid - end) * (material - lo) / (hi - lo)
-    }
+/// Pieces on the board other than kings and pawns, both colours.
+#[inline(always)]
+pub fn piece_count(board: &Board) -> i32 {
+    let pawns_kings = board.pieces[PAWN as usize] | board.pieces[KING as usize];
+    popcount(board.occupied() & !pawns_kings) as i32
 }
 
 /// Clock-keyed blend on iteration depth — the LMP/SE root-depth template, bounded. Returns the
@@ -2544,8 +2518,7 @@ impl SearchInfo {
         // Halogen pattern — non-pawn material only). Pawn-up endgames
         // shouldn't get dampened toward zero; pawns retain decisive value at
         // low non-pawn material counts.
-        // Weights and definition live in `phase_material` (shared with the
-        // phase-blended quiet pruning in negamax).
+        // Weights and definition live in `phase_material`.
         let material = phase_material(board);
         // `eval()` now returns the halfmove-INDEPENDENT score (material
         // scaling only). 50-move scaling is applied at every consumption
@@ -6795,14 +6768,14 @@ fn negamax(
     // for that has never been localised.
     let mut skip_quiets = false;
 
-    // Phase-blended shallow quiet-pruning knobs (LMP base, SEE quiet
-    // multiplier), resolved once per node: 4 popcounts on the node's board.
-    // Endgames want harder shallow quiet pruning than middlegames; see
-    // PHASE_MAT_LO/HI in `tunables!`.
-    let phase_mat = phase_material(board);
-    let lmp_base = round10(phase_blend(phase_mat,
-        LMP_BASE_10X.load(Ordering::Relaxed), LMP_BASE_END_10X.load(Ordering::Relaxed)));
-    let see_quiet_mult = phase_blend(phase_mat, tp(&SEE_QUIET_MULT), tp(&SEE_QUIET_MULT_END));
+    // Shallow quiet-pruning knobs with an endgame value (LMP base, SEE quiet
+    // multiplier), resolved once per node. Endgames want harder shallow quiet
+    // pruning than middlegames; see PHASE_END_PIECES in `tunables!`.
+    let (lmp_base, see_quiet_mult) = if piece_count(board) <= tp(&PHASE_END_PIECES) {
+        (tp10(&LMP_BASE_END_10X), tp(&SEE_QUIET_MULT_END))
+    } else {
+        (tp10(&LMP_BASE_10X), tp(&SEE_QUIET_MULT))
+    };
     let lmp_base_limit = if depth >= 1 {
         (lmp_base + depth * depth) >> (!improving as i32)
     } else {
