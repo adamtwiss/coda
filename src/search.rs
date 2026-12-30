@@ -8369,7 +8369,9 @@ fn quiescence_with_depth(
         // stand-pat is a valid lower bound on the QS node value. score_to_tt
         // stores the halfmove-independent value (raw_stand_pat); the score is
         // best_score (== stand_pat on a miss, since TT refinement needs a hit).
-        if !tt_hit
+        // Upgrade empty slots AND eval-only stubs (depth == -2) to a real
+        // depth -1 LOWER bound on stand-pat fail-high.
+        if !tt_has_search_bound(&tt_entry)
             && FEAT_TT_STORE.load(Ordering::Relaxed)
             && !info.stop.load(Ordering::Relaxed)
         {
@@ -8572,7 +8574,7 @@ fn quiescence_captures(
             };
             if cap_pt != NO_PIECE_TYPE && (cap_pt as usize) < 6 {
                 let delta_val = stand_pat + see_value(cap_pt) * tp(&SEE_MATERIAL_SCALE) / 100 + tp(&QS_DELTA_MARGIN);
-                if delta_val <= alpha {
+                if delta_val <= alpha && !board.gives_direct_check(mv) {
                     best_score = best_score.max(delta_val);
                     continue;
                 }

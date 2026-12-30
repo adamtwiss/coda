@@ -591,6 +591,11 @@ impl TT {
             }
             return;
         }
+        // Do not let eval-only stubs (depth <= -2) evict a bucket full of
+        // current-generation main-search entries.
+        if depth <= -2 && replace_score >= 0 {
+            return;
+        }
         bucket.data[replace_idx].store(new_data, Ordering::Release);
         bucket.keys[replace_idx].store(new_key, Ordering::Release);
     }
