@@ -6562,11 +6562,14 @@ fn negamax(
     let (pinned, us_pinners) = board.pinned_and_pinners();
     let mut see_pins = SeePins::with_side(board.side_to_move, pinned, us_pinners);
 
-    // ProbCut: gate the fade/margin divisions and TT check behind the cheap
-    // node-level checks so ~80% of nodes pay zero divisions.
+    // ProbCut: require pc_depth = depth - 4 - improving >= 1 (depth >= 5 + improving)
+    // so ProbCut never runs bare qsearch-only cutoffs at depth 4..5 or wastes
+    // capture generation at depth 1..3 once root_depth >= 22 fades probcut_min_depth to 1.
+    let pc_depth = depth - 4 - improving as i32;
     let probcut_beta_opt = if !in_check
         && ply > 0
         && !is_pv
+        && pc_depth >= 1
         && beta.abs() < MATE_IN_MAX_PLY
         && info.ply_state[ply_u].excluded_move == NO_MOVE
         && FEAT_PROBCUT.load(Ordering::Relaxed)
@@ -6603,9 +6606,6 @@ fn negamax(
             probcut_beta
         };
         let pc_tt_see_threshold = (pc_tt_beta - static_eval).max(0);
-        // Improving-conditioned ProbCut depth: search one ply shallower when
-        // improving. Bundled near-miss; tuned with the LMP/ProbCut cluster.
-        let pc_depth = depth - 4 - improving as i32;
         let pc_tt_move = if tt_move_noisy
             && is_pseudo_legal(board, tt_move)
             && board.is_legal(tt_move, pinned, checkers)
