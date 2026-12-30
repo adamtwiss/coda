@@ -6421,7 +6421,6 @@ fn negamax(
         && info.ply_state[ply_u].excluded_move == NO_MOVE  // Skip NMP during SE verification
         && FEAT_NMP.load(Ordering::Relaxed)
     {
-        info.stats.nmp_attempts += 1;
         // Adaptive reduction: scales with depth and eval margin above beta
         let mut r = tp10(&NMP_BASE_R_10X) + depth / tp10(&NMP_DEPTH_DIV_10X);
         // Reduce more after captures: opponent just captured, null move more likely to work.
@@ -6441,6 +6440,19 @@ fn negamax(
             r = depth - 1;
         }
 
+        // Skip NMP when TT already holds a genuine search bound (excluding
+        // depth == -2 eval-only stubs) that is deep enough and below beta to
+        // fail the unconditional verification search immediately.
+        let nmp_tt_doomed = tt_has_search_bound(&tt_entry)
+            && tt_entry.depth >= depth - r
+            && (tt_entry.flag == TT_FLAG_UPPER || tt_entry.flag == TT_FLAG_EXACT)
+            && {
+                let ts = score_from_tt(tt_entry.score, ply, board.halfmove);
+                ts < beta && tt_halfmove_ok(ts, board.halfmove)
+            };
+
+        if !nmp_tt_doomed {
+        info.stats.nmp_attempts += 1;
         board.make_null_move();
         info.tt.prefetch(board.hash);
         let null_key = board.hash; // save hash for threat detection after unmake
@@ -6508,6 +6520,7 @@ fn negamax(
             if threat_entry.hit && threat_entry.best_move != NO_MOVE {
                 threat_sq = move_to(threat_entry.best_move) as i32;
             }
+        }
         }
     }
 
