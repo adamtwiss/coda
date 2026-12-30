@@ -5971,11 +5971,11 @@ fn negamax(
             // applied — it only biases the search, while returning a stale
             // tt_score is unsafe.
             let halfmove_ok = tt_halfmove_ok(tt_score, board.halfmove);
-            // Require +1 ply of TT depth for a fail-high (LOWER) cutoff, as
-            // SF/Obsidian/PlentyChess do: fail-lows accept at tt_depth>=depth
-            // but fail-highs need tt_depth>=depth+1. A symmetric `>= depth` is
-            // notably more permissive on fail-highs.
-            if tt_depth > depth - (tt_score <= beta) as i32 && FEAT_TT_CUTOFF.load(Ordering::Relaxed) {
+            // Require +1 ply of TT depth for fail-highs (tt_score >= beta)
+            // uniformly, while fail-lows (tt_score < beta) accept tt_depth >= depth.
+            // Previously `tt_score <= beta` let `tt_score == beta` cut off at
+            // `tt_depth == depth` while rejecting strictly stronger `beta + 50`.
+            if tt_depth > depth - (tt_score < beta) as i32 && FEAT_TT_CUTOFF.load(Ordering::Relaxed) {
                 // Unified TT cutoff with node-type guard (Alexandria pattern):
                 // At non-PV nodes, accept TT cutoff when:
                 // - a fail-high entry meets a cut node (the node type that
@@ -6083,9 +6083,10 @@ fn negamax(
                 && FEAT_TT_NEARMISS.load(Ordering::Relaxed)
                 && halfmove_ok
             {
-                // TT near-miss cutoffs: accept entries 1 ply short with a score margin
+                // TT near-miss cutoffs: accept entries 1 ply short with a score margin.
+                // Guard LOWER near-miss on cut_node (consistent with direct TT cutoffs).
                 let margin = 80;
-                if tt_entry.flag == TT_FLAG_LOWER && tt_score - margin >= beta {
+                if cut_node && tt_entry.flag == TT_FLAG_LOWER && tt_score - margin >= beta {
                     info.stats.tt_near_miss += 1;
                     return tt_score - margin;
                 }
