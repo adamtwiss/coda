@@ -6059,12 +6059,13 @@ fn negamax(
                 && halfmove_ok
             {
                 // TT near-miss cutoffs: accept entries 1 ply short with a score margin
+                // (EXACT proves both bounds, so include it in both directions).
                 let margin = 80;
-                if tt_entry.flag == TT_FLAG_LOWER && tt_score - margin >= beta {
+                if tt_entry.flag != TT_FLAG_UPPER && tt_score - margin >= beta {
                     info.stats.tt_near_miss += 1;
                     return tt_score - margin;
                 }
-                if tt_entry.flag == TT_FLAG_UPPER && tt_score + margin <= alpha {
+                if tt_entry.flag != TT_FLAG_LOWER && tt_score + margin <= alpha {
                     info.stats.tt_near_miss += 1;
                     return tt_score + margin;
                 }
