@@ -128,15 +128,12 @@ impl TTBucket {
     }
 
     fn clear(&self) {
-        // Use Release to pair with the Acquire loads at probe() sites.
-        // On x86 store-release is the same instruction as a relaxed store;
-        // on aarch64 it inserts a `stlr`. Without this, an aarch64 reader
-        // could observe a torn slot (e.g. post-clear `data` with pre-clear
-        // `keys`) — the XOR-verification then accepts garbage. clear() is
-        // single-threaded today, so this is defensive; it costs nothing and
-        // closes the gap if a background clear ever lands.
+        // Pair `data` Relaxed + `keys` Release with the reader's `keys` Relaxed
+        // -> `fence(Acquire)` -> `data` Relaxed sequence. clear() is
+        // single-threaded today; keeping `keys` Release preserves the exact
+        // happens-before contract if background clearing is ever added.
         for i in 0..BUCKET_SIZE {
-            self.data[i].store(0, Ordering::Release);
+            self.data[i].store(0, Ordering::Relaxed);
             self.keys[i].store(0, Ordering::Release);
         }
     }
@@ -448,39 +445,42 @@ impl TT {
         (hash as usize) & self.mask
     }
 
-    /// Probe the TT for a position. Lock-free via atomic loads.
+    /// Probe the TT for a position hash. Lock-free via Relaxed loads + a single
+    /// Acquire fence.
     ///
-    /// Memory ordering on aarch64: load `keys` first with Acquire, then `data`
-    /// with Acquire. Pairs with the Release stores in `store()` so any reader
-    /// observing a new key is guaranteed to see the matching new data.
-    /// On x86 this is essentially free (Acquire/Release degenerate to Relaxed
-    /// in the hardware ordering); on aarch64 it adds a `dmb ishld` barrier
-    /// per load — necessary because aarch64's weaker model would otherwise
-    /// allow the writer's two stores to be observed out of order, which
-    /// could let the XOR check accept old data under a new key by
-    /// coincidental 32-bit collision.
+    /// Writer sequence: `data.store(new_data, Relaxed)` followed by
+    /// `keys.store(new_key, Release)`. Reader sequence: load all 5 `keys[i]`
+    /// `Relaxed`, execute one `fence(Ordering::Acquire)` (`dmb ishld` on
+    /// aarch64; no instruction on x86-64), then load all 5 `data[i]` `Relaxed`.
+    /// By the release-fence happens-before rule, any reader observing `new_key`
+    /// is guaranteed to observe the matching `new_data` (or newer) while
+    /// replacing 10 `ldar` barriers with one fence and enabling ARM `ldp`
+    /// load-pair coalescing.
     pub fn probe(&self, hash: u64) -> TTEntry {
         let idx = self.bucket_index(hash);
         let bucket = &self.buckets[idx];
         let key_upper = (hash >> 32) as u32;
-        // Branch-free scan. All five slots share one cache line, so load
-        // them all, test each, and keep the LOWEST matching index (reverse
-        // walk + select). Same result as the former first-match early exit
-        // without its per-slot mispredicts (LBR: ~1.4% of all mispredicts).
-        // The only branch left is hit vs miss, which the caller tests anyway.
-        let mut datas = [0u64; BUCKET_SIZE];
-        let mut hit = BUCKET_SIZE;
-        for i in (0..BUCKET_SIZE).rev() {
-            let stored_key = bucket.keys[i].load(Ordering::Acquire);
-            let data = bucket.data[i].load(Ordering::Acquire);
-            datas[i] = data;
-            let ok = (stored_key ^ (data as u32) == key_upper) & (unpack_flag(data) != TT_FLAG_NONE);
-            hit = if ok { i } else { hit };
+        // Branch-free scan in registers (no stack `datas` bounce). All five
+        // slots share one cache line: load all keys, issue a single Acquire
+        // fence, then load all data words and select the LOWEST matching slot
+        // via a reverse walk.
+        let mut stored_keys = [0u32; BUCKET_SIZE];
+        for i in 0..BUCKET_SIZE {
+            stored_keys[i] = bucket.keys[i].load(Ordering::Relaxed);
         }
-        if hit == BUCKET_SIZE {
+        std::sync::atomic::fence(Ordering::Acquire);
+        let mut hit_data = 0u64;
+        let mut found = false;
+        for i in (0..BUCKET_SIZE).rev() {
+            let data = bucket.data[i].load(Ordering::Relaxed);
+            let ok = (stored_keys[i] ^ (data as u32) == key_upper) & (unpack_flag(data) != TT_FLAG_NONE);
+            hit_data = if ok { data } else { hit_data };
+            found |= ok;
+        }
+        if !found {
             return TTEntry::miss();
         }
-        let data = datas[hit];
+        let data = hit_data;
         TTEntry {
             best_move: unpack_move(data),
             flag: unpack_flag(data),
@@ -510,25 +510,27 @@ impl TT {
         let new_data = pack_data(best_move, flag, static_eval, score, depth, gen, is_pv);
         let new_key = key_upper ^ (new_data as u32);
 
-        // Scan all 5 slots: key match, empty, or worst-scoring
-        // Branch-free slot scan (one cache line). `special` is the LOWEST
-        // index that is empty or holds this key — exactly the slot the
-        // former early-exit loop would have stopped at; `replace_idx` is
-        // the first minimum of the replacement score over all slots, only
-        // consulted when no special slot exists (then every slot took part
-        // in the old loop too). The scan's per-slot branches were ~2.2% of
-        // all mispredicts; what remains branches on the outcome, once.
-        let mut datas = [0u64; BUCKET_SIZE];
+        // Branch-free slot scan in registers (one cache line, single Acquire
+        // fence). `special` is the LOWEST index that is empty or holds this
+        // key; `special_data` caches its word in a register (no stack array);
+        // `replace_idx` is the first minimum of replacement score across all
+        // slots, only used when no special slot exists.
+        let mut slot_keys = [0u32; BUCKET_SIZE];
+        for i in 0..BUCKET_SIZE {
+            slot_keys[i] = bucket.keys[i].load(Ordering::Relaxed);
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
         let mut special = BUCKET_SIZE;
+        let mut special_data = 0u64;
         let mut replace_idx = 0;
         let mut replace_score = i32::MAX;
         for i in 0..BUCKET_SIZE {
-            let slot_key = bucket.keys[i].load(Ordering::Acquire);
-            let slot_data = bucket.data[i].load(Ordering::Acquire);
-            datas[i] = slot_data;
-            let recovered_upper = slot_key ^ (slot_data as u32);
+            let slot_data = bucket.data[i].load(Ordering::Relaxed);
+            let recovered_upper = slot_keys[i] ^ (slot_data as u32);
             let is_special = (unpack_flag(slot_data) == TT_FLAG_NONE) | (recovered_upper == key_upper);
-            special = if is_special & (special == BUCKET_SIZE) { i } else { special };
+            let take_special = is_special & (special == BUCKET_SIZE);
+            special = if take_special { i } else { special };
+            special_data = if take_special { slot_data } else { special_data };
             let age = gen.wrapping_sub(unpack_generation(slot_data)) as i32;
             let slot_score = unpack_depth(slot_data) - age * 8;
             let better = slot_score < replace_score;
@@ -536,9 +538,9 @@ impl TT {
             replace_idx = if better { i } else { replace_idx };
         }
         if special < BUCKET_SIZE {
-            let slot_data = datas[special];
+            let slot_data = special_data;
             if unpack_flag(slot_data) == TT_FLAG_NONE {
-                bucket.data[special].store(new_data, Ordering::Release);
+                bucket.data[special].store(new_data, Ordering::Relaxed);
                 bucket.keys[special].store(new_key, Ordering::Release);
                 return;
             }
@@ -555,7 +557,7 @@ impl TT {
                 };
                 let stored_data = pack_data(effective_move, flag, static_eval, score, depth, gen, is_pv);
                 let stored_key = key_upper ^ (stored_data as u32);
-                bucket.data[special].store(stored_data, Ordering::Release);
+                bucket.data[special].store(stored_data, Ordering::Relaxed);
                 bucket.keys[special].store(stored_key, Ordering::Release);
             } else if depth > 0 && bounds_contradict(unpack_flag(slot_data), unpack_score(slot_data), flag, score) {
                 // Refused write that CONTRADICTS the deep entry: the shallower
@@ -591,7 +593,7 @@ impl TT {
             }
             return;
         }
-        bucket.data[replace_idx].store(new_data, Ordering::Release);
+        bucket.data[replace_idx].store(new_data, Ordering::Relaxed);
         bucket.keys[replace_idx].store(new_key, Ordering::Release);
     }
 
@@ -632,10 +634,14 @@ impl TT {
     pub fn decay_wrong_bound(&self, hash: u64, seen_depth: i32, seen_flag: u8) -> bool {
         let bucket = &self.buckets[self.bucket_index(hash)];
         let key_upper = (hash >> 32) as u32;
+        let mut slot_keys = [0u32; BUCKET_SIZE];
         for i in 0..BUCKET_SIZE {
-            let slot_key = bucket.keys[i].load(Ordering::Acquire);
-            let data = bucket.data[i].load(Ordering::Acquire);
-            if slot_key ^ (data as u32) == key_upper
+            slot_keys[i] = bucket.keys[i].load(Ordering::Relaxed);
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        for i in 0..BUCKET_SIZE {
+            let data = bucket.data[i].load(Ordering::Relaxed);
+            if slot_keys[i] ^ (data as u32) == key_upper
                 && unpack_flag(data) == seen_flag
                 && unpack_depth(data) == seen_depth
             {
