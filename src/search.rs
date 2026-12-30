@@ -7035,10 +7035,14 @@ let singular_beta = tt_score_local - depth;
                     // explores the equilibrium where pruning compensates.
                     let is_tt_quiet = !is_cap && !is_promo;
                     let corr_abs = correction_value(info, board, ply_u).abs();
-                    let dext_margin = tp(&DEXT_MARGIN_PV) * is_pv as i32
+                    // Keep a positive floor so large |corrhist| on non-PV quiet
+                    // TT moves cannot drive dext_margin <= 0 and trigger
+                    // unconditional double extensions.
+                    let dext_margin = (tp(&DEXT_MARGIN_PV) * is_pv as i32
                                     - tp(&DEXT_MARGIN_QUIET) * is_tt_quiet as i32
                                     - tp(&DEXT_MARGIN_CORR) * corr_abs / 128
-                                    + tp(&DEXT_MARGIN_BASE);
+                                    + tp(&DEXT_MARGIN_BASE))
+                                    .max(4);
 
                     singular_extension = 1;
                     info.stats.singular_ext += 1;
