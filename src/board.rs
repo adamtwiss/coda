@@ -38,6 +38,12 @@ pub struct Board {
     pub halfmove: u16,       // halfmove clock for 50-move rule
     pub fullmove: u16,       // fullmove number
     pub plies_from_null: u16, // plies since last null move (for cuckoo cycle detection)
+    /// Incremental total piece count (maintained in put/remove_piece_no_hash).
+    pub piece_count: u8,
+    /// Incremental non-pawn phase material (N=B=422, R=642, Q=1015).
+    pub phase_material: u16,
+    /// Incremental white-positive SEE material balance (P=100, N=B=420, R=640, Q=1200; K=0).
+    pub signed_material: i32,
 
     pub hash: u64,           // Zobrist hash
     pub pawn_hash: u64,      // Zobrist hash of pawns only (for correction history)
@@ -226,6 +232,9 @@ impl Board {
             halfmove: 0,
             fullmove: 1,
             plies_from_null: 0,
+            piece_count: 0,
+            phase_material: 0,
+            signed_material: 0,
             hash: 0,
             pawn_hash: 0,
             non_pawn_key: [0; 2],
@@ -276,19 +285,35 @@ impl Board {
     /// Put a piece on the board (no hash update).
     #[inline]
     fn put_piece_no_hash(&mut self, color: Color, pt: u8, sq: u8) {
+        const PHASE_WEIGHTS: [u16; 8] = [0, 422, 422, 642, 1015, 0, 0, 0];
+        const SIGNED_MAT_WEIGHTS: [[i32; 8]; 2] = [
+            [100, 420, 420, 640, 1200, 0, 0, 0],
+            [-100, -420, -420, -640, -1200, 0, 0, 0],
+        ];
         let bb = 1u64 << sq;
         self.pieces[pt as usize] |= bb;
         self.colors[color as usize] |= bb;
         self.mailbox[sq as usize] = pt;
+        self.piece_count += 1;
+        self.phase_material += PHASE_WEIGHTS[(pt & 7) as usize];
+        self.signed_material += SIGNED_MAT_WEIGHTS[(color & 1) as usize][(pt & 7) as usize];
     }
 
     /// Remove a piece from the board (no hash update).
     #[inline]
     fn remove_piece_no_hash(&mut self, color: Color, pt: u8, sq: u8) {
+        const PHASE_WEIGHTS: [u16; 8] = [0, 422, 422, 642, 1015, 0, 0, 0];
+        const SIGNED_MAT_WEIGHTS: [[i32; 8]; 2] = [
+            [100, 420, 420, 640, 1200, 0, 0, 0],
+            [-100, -420, -420, -640, -1200, 0, 0, 0],
+        ];
         let bb = 1u64 << sq;
         self.pieces[pt as usize] ^= bb;
         self.colors[color as usize] ^= bb;
         self.mailbox[sq as usize] = NO_PIECE_TYPE;
+        self.piece_count -= 1;
+        self.phase_material -= PHASE_WEIGHTS[(pt & 7) as usize];
+        self.signed_material -= SIGNED_MAT_WEIGHTS[(color & 1) as usize][(pt & 7) as usize];
     }
 
     /// Put a piece on the board with hash update.
@@ -543,6 +568,9 @@ impl Board {
         self.pieces = [0; 6];
         self.colors = [0; 2];
         self.mailbox = [NO_PIECE_TYPE; 64];
+        self.piece_count = 0;
+        self.phase_material = 0;
+        self.signed_material = 0;
         self.pawn_hash = 0;
         self.undo_stack.clear();
 
