@@ -1072,6 +1072,11 @@ impl MovePicker {
     /// the skip check, deepening LMR on late bad captures).
     ///
     /// No-op outside the Quiets stage (guard for edge orderings).
+    #[inline]
+    pub fn in_bad_captures(&self) -> bool {
+        self.stage == Stage::BadCaptures
+    }
+
     pub fn skip_remaining_quiets(&mut self) {
         if self.stage == Stage::Quiets {
             self.stage = Stage::BadCaptures;
