@@ -7111,15 +7111,20 @@ let singular_beta = tt_score_local - depth;
         if FEAT_BAD_NOISY.load(Ordering::Relaxed) && is_cap && !in_check && ply > 0 && depth <= tp10(&BAD_NOISY_DEPTH_10X) && mv != tt_move
             && !is_promo && !is_loss(best_score)
             && static_eval > -INFINITY
-            && static_eval + depth * tp(&BAD_NOISY_MARGIN)
-                + see_value(captured_pt) * tp(&SEE_MATERIAL_SCALE) / 100 * tp(&BNFP_VICTIM_PCT) / 100
-                + crate::movepicker::capt_hist_score_static(board, &info.history, mv) / tp(&BNFP_CAPT_HIST_DIV).max(1)
-                <= alpha
-            && !see_ge_cached(board, mv, 0, &mut see_pins)
-            && !board.gives_direct_check(mv)
         {
-            trace_gate!(info, board.hash, ply, mv, "bad_noisy", depth, move_count);
-            continue;
+            let bnfp_val = static_eval + depth * tp(&BAD_NOISY_MARGIN)
+                + see_value(captured_pt) * tp(&SEE_MATERIAL_SCALE) / 100 * tp(&BNFP_VICTIM_PCT) / 100
+                + crate::movepicker::capt_hist_score_static(board, &info.history, mv) / tp(&BNFP_CAPT_HIST_DIV).max(1);
+            // Extend capture futility to non-PV SEE >= 0 captures using QS_DELTA_MARGIN
+            // as the base offset so depth >= 1 stays monotonically wider than QS delta.
+            if bnfp_val <= alpha
+                && ((!is_pv && bnfp_val + tp(&QS_DELTA_MARGIN) <= alpha)
+                    || !see_ge_cached(board, mv, 0, &mut see_pins))
+                && !board.gives_direct_check(mv)
+            {
+                trace_gate!(info, board.hash, ply, mv, "bad_noisy", depth, move_count);
+                continue;
+            }
         }
 
         // Pre-make TT prefetch: issue the child-bucket fetch
