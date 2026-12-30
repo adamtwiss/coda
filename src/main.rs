@@ -75,6 +75,7 @@ pub fn init() {
         bitboard::init_bitboards();
         zobrist::init_zobrist();
         search::init_lmr();
+        movepicker::init_offense_lift();
         cuckoo::init_cuckoo();
         nnue::init_nnue();
         threats::init_threats();
@@ -722,6 +723,12 @@ fn main() {
                         // -- the parameter looked dead when it is live.
                         if pname.starts_with("LMR_C") || pname == "LMR_BASE_CENTI" {
                             lmr_c_changed = true;
+                        }
+                        if pname == "QUIET_CHECK_BONUS"
+                            || pname == "OFFENSE_SCALE_PCT"
+                            || pname == "OFFENSE_MOVER_W_PCT"
+                        {
+                            movepicker::init_offense_lift();
                         }
                         matched = true;
                         break;

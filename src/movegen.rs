@@ -50,6 +50,9 @@ impl MoveList {
     /// `NO_MOVE`, which no generator emits).
     #[inline]
     pub fn remove(&mut self, mv: Move) {
+        if mv == NO_MOVE {
+            return;
+        }
         if let Some(p) = self.as_slice().iter().position(|&m| m == mv) {
             self.moves.copy_within(p + 1..self.len, p);
             self.len -= 1;
@@ -93,6 +96,20 @@ impl MoveList {
     pub fn set_slot(&mut self, i: usize, mv: Move) {
         debug_assert!(i < MAX_MOVES, "MoveList::set_slot out of bounds: {}", i);
         self.moves[i].write(mv);
+    }
+
+    /// Unchecked slot read for `pick_best` (caller guarantees `i < len <= MAX_MOVES`).
+    #[inline(always)]
+    pub unsafe fn get_unchecked(&self, i: usize) -> Move {
+        debug_assert!(i < self.len && i < MAX_MOVES);
+        self.moves.get_unchecked(i).assume_init()
+    }
+
+    /// Unchecked slot write for `pick_best` (caller guarantees `i < MAX_MOVES`).
+    #[inline(always)]
+    pub unsafe fn set_slot_unchecked(&mut self, i: usize, mv: Move) {
+        debug_assert!(i < MAX_MOVES);
+        self.moves.get_unchecked_mut(i).write(mv);
     }
 
     /// Swap two slots — used by MovePicker's selection-sort partial pass.

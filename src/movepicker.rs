@@ -591,14 +591,16 @@ impl MovePicker {
 
         let history = unsafe { &*self.history };
         let see_hist_scale = crate::search::CAPT_SEE_HIST_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+        let mvv_mult = crate::search::MVV_CAP_MULT.load(std::sync::atomic::Ordering::Relaxed);
+        let us = board.side_to_move;
 
         for i in 0..generated {
             let m = self.moves.get(i);
             if m == self.tt_move {
                 continue;
             }
-            let capt_hist = capt_hist_score_static(board, history, m);
-            let cap_score = mvv_lva(board, m) + capt_hist;
+            let (capt_hist, mvv) = score_capture_parts(board, us, history, mvv_mult, m);
+            let cap_score = mvv + capt_hist;
             let see_threshold = -capt_hist * see_hist_scale / MAX_HISTORY;
             if !see_ge_cached(board, m, see_threshold, see_pins) {
                 if bad_len < 256 {
@@ -679,19 +681,15 @@ impl MovePicker {
         let quiet_check_bonus = crate::search::QUIET_CHECK_BONUS.load(Ordering::Relaxed);
         let quiet_check_see_margin = crate::search::QUIET_CHECK_SEE_MARGIN.load(Ordering::Relaxed);
         let kf_bonus = crate::search::KNIGHT_FORK_BONUS.load(Ordering::Relaxed);
-        // Threat-lift numerator, hoisted: QUIET_CHECK_BONUS * SCALE/100 (at
-        // most 30000 * 2, so `offense_base * t` stays far inside i32).
-        let offense_base =
-            quiet_check_bonus * crate::search::OFFENSE_SCALE_PCT.load(Ordering::Relaxed) / 100;
-        let offense_mover_w = crate::search::OFFENSE_MOVER_W_PCT.load(Ordering::Relaxed);
         let us = board.side_to_move;
         let them = 1 - us;
         let occ = board.colors[us as usize] | board.colors[them as usize];
         let their_bb = board.colors[them as usize];
         let enemy_q = board.pieces[QUEEN as usize] & their_bb;
         let enemy_r = board.pieces[ROOK as usize] & their_bb;
+        let enemy_qr = enemy_q | enemy_r;
         let enemy_m = (board.pieces[BISHOP as usize] | board.pieces[KNIGHT as usize]) & their_bb;
-        let enemy_non_pawns = enemy_q | enemy_r | enemy_m;
+        let enemy_non_pawns = enemy_qr | enemy_m;
         let their_pawns = board.pieces[PAWN as usize] & their_bb;
         let enemy_pawn_attacks = if them == WHITE {
             ((their_pawns & !FILE_A) << 7) | ((their_pawns & !FILE_H) << 9)
@@ -699,13 +697,9 @@ impl MovePicker {
             ((their_pawns & !FILE_A) >> 9) | ((their_pawns & !FILE_H) >> 7)
         };
         const _: () = assert!(see_value(KNIGHT) == see_value(BISHOP));
-        let mover_terms: [i32; 5] = [
-            see_value(PAWN) * offense_mover_w / 100,
-            see_value(KNIGHT) * offense_mover_w / 100,
-            see_value(BISHOP) * offense_mover_w / 100,
-            see_value(ROOK) * offense_mover_w / 100,
-            see_value(QUEEN) * offense_mover_w / 100,
-        ];
+        // SAFETY: initialized at startup (crate::init) and rebuilt only between
+        // searches via UCI setoption / CLI --set (mirrors LMR_TABLE).
+        let offense_lift = &raw const OFFENSE_LIFT;
 
         // Reverse-attack reachability masks from enemy non-pawns on current `occ`.
         // For any quiet slider move (from -> to) whose `from` does not lie in the
@@ -743,8 +737,10 @@ impl MovePicker {
             while bb != 0 { orth_m |= rook_attacks(pop_lsb(&mut bb), occ); }
             orth_all = orth_q | orth_r | orth_m;
         }
+        let diag_qr = diag_q | diag_r;
+        let orth_qr = orth_q | orth_r;
         let queen_q = diag_q | orth_q;
-        let queen_r = diag_r | orth_r;
+        let queen_qr = diag_qr | orth_qr;
         let queen_all = diag_all | orth_all;
 
         // Everything the per-move loop reads from `self` is fixed for this
@@ -771,12 +767,9 @@ impl MovePicker {
 
             let from = move_from(m);
             let to = move_to(m);
-            let piece = board.piece_at(from);
-            // Hoisted: piece_type_at(from) was previously recomputed in up
-            // to 4 score-term blocks below.
             let pt = board.piece_type_at(from);
-            // A generated move always has a piece on its origin square.
-            debug_assert!(piece != NO_PIECE);
+            debug_assert!(pt != NO_PIECE_TYPE);
+            let piece = make_piece(us, pt);
             let gp = go_piece(piece);
 
             let mut score = if main_4d {
@@ -853,115 +846,63 @@ impl MovePicker {
             let to_bb = 1u64 << to;
             if enemy_non_pawns != 0 && pt < 5 && (pt == 0 || (enemy_pawn_attacks & to_bb) == 0) {
                 let from_bb = 1u64 << from;
-                let t_val = match pt {
+                // Branchless target tier: 0 = none, 1 = minor, 2 = rook, 3 = queen.
+                // Since q <= qr <= all, summing the 3 predicates maps exact tiers.
+                let tier = match pt {
                     0 => {
                         let hits = pawn_attacks(us, to as u32) & enemy_non_pawns;
-                        if hits == 0 {
-                            0
-                        } else if hits & enemy_q != 0 {
-                            see_value(QUEEN)
-                        } else if hits & enemy_r != 0 {
-                            see_value(ROOK)
-                        } else {
-                            see_value(KNIGHT)
-                        }
+                        ((hits != 0) as usize)
+                            + (((hits & enemy_qr) != 0) as usize)
+                            + (((hits & enemy_q) != 0) as usize)
                     }
                     1 => {
                         let hits = knight_attacks(to as u32) & enemy_non_pawns;
-                        if hits == 0 {
-                            0
-                        } else {
-                            // Knight-fork bonus: knight move attacking 2+ enemy
-                            // non-pawn pieces from `to` is a fork.
-                            if kf_bonus > 0 && (hits & (hits - 1)) != 0 {
-                                score += kf_bonus;
-                            }
-                            if hits & enemy_q != 0 {
-                                see_value(QUEEN)
-                            } else if hits & enemy_r != 0 {
-                                see_value(ROOK)
-                            } else {
-                                see_value(KNIGHT)
-                            }
+                        if kf_bonus > 0 && (hits & hits.wrapping_sub(1)) != 0 {
+                            score += kf_bonus;
                         }
+                        ((hits != 0) as usize)
+                            + (((hits & enemy_qr) != 0) as usize)
+                            + (((hits & enemy_q) != 0) as usize)
                     }
                     2 => {
                         if use_diag && (from_bb & diag_all) == 0 {
-                            if to_bb & diag_all == 0 {
-                                0
-                            } else if to_bb & diag_q != 0 {
-                                see_value(QUEEN)
-                            } else if to_bb & diag_r != 0 {
-                                see_value(ROOK)
-                            } else {
-                                see_value(KNIGHT)
-                            }
+                            (((to_bb & diag_all) != 0) as usize)
+                                + (((to_bb & diag_qr) != 0) as usize)
+                                + (((to_bb & diag_q) != 0) as usize)
                         } else {
                             let hits = bishop_attacks(to as u32, occ & !from_bb) & enemy_non_pawns;
-                            if hits == 0 {
-                                0
-                            } else if hits & enemy_q != 0 {
-                                see_value(QUEEN)
-                            } else if hits & enemy_r != 0 {
-                                see_value(ROOK)
-                            } else {
-                                see_value(KNIGHT)
-                            }
+                            ((hits != 0) as usize)
+                                + (((hits & enemy_qr) != 0) as usize)
+                                + (((hits & enemy_q) != 0) as usize)
                         }
                     }
                     3 => {
                         if use_orth && (from_bb & orth_all) == 0 {
-                            if to_bb & orth_all == 0 {
-                                0
-                            } else if to_bb & orth_q != 0 {
-                                see_value(QUEEN)
-                            } else if to_bb & orth_r != 0 {
-                                see_value(ROOK)
-                            } else {
-                                see_value(KNIGHT)
-                            }
+                            (((to_bb & orth_all) != 0) as usize)
+                                + (((to_bb & orth_qr) != 0) as usize)
+                                + (((to_bb & orth_q) != 0) as usize)
                         } else {
                             let hits = rook_attacks(to as u32, occ & !from_bb) & enemy_non_pawns;
-                            if hits == 0 {
-                                0
-                            } else if hits & enemy_q != 0 {
-                                see_value(QUEEN)
-                            } else if hits & enemy_r != 0 {
-                                see_value(ROOK)
-                            } else {
-                                see_value(KNIGHT)
-                            }
+                            ((hits != 0) as usize)
+                                + (((hits & enemy_qr) != 0) as usize)
+                                + (((hits & enemy_q) != 0) as usize)
                         }
                     }
                     _ => {
                         // pt == 4 (QUEEN)
                         if use_diag && use_orth && (from_bb & queen_all) == 0 {
-                            if to_bb & queen_all == 0 {
-                                0
-                            } else if to_bb & queen_q != 0 {
-                                see_value(QUEEN)
-                            } else if to_bb & queen_r != 0 {
-                                see_value(ROOK)
-                            } else {
-                                see_value(KNIGHT)
-                            }
+                            (((to_bb & queen_all) != 0) as usize)
+                                + (((to_bb & queen_qr) != 0) as usize)
+                                + (((to_bb & queen_q) != 0) as usize)
                         } else {
                             let hits = queen_attacks(to as u32, occ & !from_bb) & enemy_non_pawns;
-                            if hits == 0 {
-                                0
-                            } else if hits & enemy_q != 0 {
-                                see_value(QUEEN)
-                            } else if hits & enemy_r != 0 {
-                                see_value(ROOK)
-                            } else {
-                                see_value(KNIGHT)
-                            }
+                            ((hits != 0) as usize)
+                                + (((hits & enemy_qr) != 0) as usize)
+                                + (((hits & enemy_q) != 0) as usize)
                         }
                     }
                 };
-                if t_val != 0 {
-                    score += offense_base * t_val / (t_val + mover_terms[pt as usize]);
-                }
+                score += unsafe { (*offense_lift)[pt as usize][tier] };
             }
 
             self.scores[i].write(score);
@@ -987,6 +928,8 @@ impl MovePicker {
         let cm = crate::search::tp10(&crate::search::CONT_HIST_MULT_10X);
         let cont_weights = [cm, cm, 1i32, 1]; // ply-1, ply-2, ply-4, ply-6
         let pw = crate::search::tp10(&crate::search::PAWN_HIST_MULT_10X);
+        let mvv_mult = crate::search::MVV_CAP_MULT.load(std::sync::atomic::Ordering::Relaxed);
+        let us = board.side_to_move;
         let cont_hist_subs = self.resolve_cont_hist_subs();
 
         for i in 0..n {
@@ -1001,16 +944,8 @@ impl MovePicker {
             // captures.
             let is_cap = board.is_capture(m);
             let score = if is_cap {
-                // Capture (possibly also a promotion): MVV-LVA + capture
-                // history. mvv_lva folds in the promotion material delta, so
-                // capture-promotions rank above ordinary captures.
-                //
-                // The (1<<20) base makes the capture band uncrossable: quiet
-                // history sums span ±80k, so a smaller offset lets a hot quiet
-                // outrank a fresh capture of the checker. The constant only
-                // has to dominate the mvv+captHist range, which still orders
-                // moves within the band.
-                (1 << 20) + mvv_lva(board, m) + capt_hist_score_static(board, history, m)
+                let (capt_hist, mvv) = score_capture_parts(board, us, history, mvv_mult, m);
+                (1 << 20) + mvv + capt_hist
             } else if is_promotion(m) {
                 if flags == FLAG_PROMOTE_Q {
                     9000
@@ -1079,96 +1014,136 @@ impl MovePicker {
         }
     }
 
-    /// Selection sort: find best from current index, swap to front, return it.
-    /// Selection sort: find best scored move and swap to front.
+    /// Selection sort: find best scored move and advance via branchless half-swap.
+    #[inline]
     fn pick_best(&mut self) -> Move {
-        if self.index >= self.moves.len {
+        let cur = self.index;
+        let len = self.moves.len.min(crate::movegen::MAX_MOVES);
+        if cur >= len {
             return NO_MOVE;
         }
 
-        let mut best_idx = self.index;
-        // SAFETY (all assume_init below): scores[0..moves.len) are written
-        // by the generate/restore paths before any move is exposed — see
-        // the invariant on the `scores` field declaration. index < moves.len
-        // is checked above and the loop bound is moves.len.
-        let mut best_score = unsafe { self.scores[self.index].assume_init() };
-
-        for i in (self.index + 1)..self.moves.len {
-            let s = unsafe { self.scores[i].assume_init() };
-            if s > best_score {
-                best_score = s;
-                best_idx = i;
+        let mut best_idx = cur;
+        // SAFETY: `cur < len <= MAX_MOVES`; scores[0..len) are written before
+        // pick_best is called. Half-swap preserves exact [cur+1..len) order.
+        unsafe {
+            let cur_score = self.scores.get_unchecked(cur).assume_init();
+            let mut best_score = cur_score;
+            for i in (cur + 1)..len {
+                let s = self.scores.get_unchecked(i).assume_init();
+                if s > best_score {
+                    best_score = s;
+                    best_idx = i;
+                }
             }
+            let mv = self.moves.get_unchecked(best_idx);
+            let cur_mv = self.moves.get_unchecked(cur);
+            self.moves.set_slot_unchecked(best_idx, cur_mv);
+            self.scores.get_unchecked_mut(best_idx).write(cur_score);
+            self.index = cur + 1;
+            mv
         }
-
-        if best_idx != self.index {
-            self.moves.swap(self.index, best_idx);
-            // Swapping MaybeUninit slots is safe — no reads of the contents.
-            self.scores.swap(self.index, best_idx);
-        }
-
-        let mv = self.moves.get(self.index);
-        self.index += 1;
-        mv
     }
 
 }
 
-/// Capture history score for a capture move.
-/// Capture history score lookup. Public for use by QMovePicker.
+/// Precomputed threat-lift table: `OFFENSE_LIFT[mover_pt][target_tier]`
+/// where `mover_pt` is `0..5` (P/N/B/R/Q) and `target_tier` is
+/// `0 = none, 1 = minor (N/B), 2 = rook, 3 = queen`.
+static mut OFFENSE_LIFT: [[i32; 4]; 5] = [[0; 4]; 5];
+
+/// Rebuild `OFFENSE_LIFT` from live `QUIET_CHECK_BONUS`, `OFFENSE_SCALE_PCT`,
+/// and `OFFENSE_MOVER_W_PCT`. Called at startup and on UCI/CLI option changes.
+pub fn init_offense_lift() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const TARGET_VALS: [i32; 4] = [0, see_value(KNIGHT), see_value(ROOK), see_value(QUEEN)];
+    const MOVER_VALS: [i32; 5] = [
+        see_value(PAWN),
+        see_value(KNIGHT),
+        see_value(BISHOP),
+        see_value(ROOK),
+        see_value(QUEEN),
+    ];
+    let qcb = crate::search::QUIET_CHECK_BONUS.load(Relaxed);
+    let scale = crate::search::OFFENSE_SCALE_PCT.load(Relaxed);
+    let mover_w = crate::search::OFFENSE_MOVER_W_PCT.load(Relaxed);
+    let offense_base = qcb * scale / 100;
+    let mut table = [[0i32; 4]; 5];
+    for pt in 0..5 {
+        let mover_term = MOVER_VALS[pt] * mover_w / 100;
+        for tier in 1..4 {
+            let t_val = TARGET_VALS[tier];
+            table[pt][tier] = offense_base * t_val / (t_val + mover_term);
+        }
+    }
+    // SAFETY: called once at startup before search threads start, or from the
+    // single-threaded UCI/CLI option handler between searches (mirrors init_lmr).
+    unsafe {
+        OFFENSE_LIFT = table;
+    }
+}
+
+/// Shared capture-scoring helper: computes `(capt_hist, mvv_lva)` with one
+/// mailbox read of `from`/`to`, pre-loaded `us` and `mvv_mult`.
+#[inline(always)]
+fn score_capture_parts(
+    board: &Board,
+    us: Color,
+    history: &History,
+    mvv_mult: i32,
+    m: Move,
+) -> (i32, i32) {
+    let from = move_from(m);
+    let to = move_to(m);
+    let from_pt = board.piece_type_at(from);
+    let victim_pt = board.piece_type_at(to);
+    let flags = move_flags(m);
+
+    let capt_hist = if from_pt == NO_PIECE_TYPE {
+        0
+    } else {
+        let ct = if victim_pt == NO_PIECE_TYPE {
+            (flags == FLAG_EN_PASSANT) as usize
+        } else {
+            captured_type(victim_pt)
+        };
+        history.capture[go_piece(make_piece(us, from_pt))][to as usize][ct] as i32
+    };
+
+    let promo_bonus = if is_promotion(m) {
+        (see_value(promotion_piece_type(m)) - see_value(PAWN)) * mvv_mult
+    } else {
+        0
+    };
+    let mvv = if victim_pt == NO_PIECE_TYPE {
+        if flags == FLAG_EN_PASSANT {
+            see_value(PAWN) * mvv_mult
+        } else {
+            promo_bonus
+        }
+    } else {
+        see_value(victim_pt) * mvv_mult + promo_bonus
+    };
+    (capt_hist, mvv)
+}
+
+/// Capture history score lookup. Public for use by search pruning/LMR.
 #[inline]
 pub fn capt_hist_score_static(board: &Board, history: &History, m: Move) -> i32 {
     let from = move_from(m);
     let to = move_to(m);
-    let piece = board.piece_at(from);
-    if piece == NO_PIECE {
+    let from_pt = board.piece_type_at(from);
+    if from_pt == NO_PIECE_TYPE {
         return 0;
     }
+    let piece = make_piece(board.side_to_move, from_pt);
     let victim_pt = board.piece_type_at(to);
     let ct = if victim_pt == NO_PIECE_TYPE {
-        if move_flags(m) == FLAG_EN_PASSANT {
-            1 // pawn
-        } else {
-            0 // empty
-        }
+        (move_flags(m) == FLAG_EN_PASSANT) as usize
     } else {
         captured_type(victim_pt)
     };
     history.capture[go_piece(piece)][to as usize][ct] as i32
-}
-
-/// MVV-LVA score for a capture.
-fn mvv_lva(board: &Board, m: Move) -> i32 {
-    let to = move_to(m);
-    let from = move_from(m);
-
-    let mult = crate::search::MVV_CAP_MULT.load(std::sync::atomic::Ordering::Relaxed);
-    let target_pt = board.piece_type_at(to);
-
-    // Add the promotion material delta (promoted piece - pawn) so promotions
-    // carry a large base bonus. Without it a non-capture promotion scores 0 in
-    // MVV and hits an empty capt_hist slot, ranking BELOW any ordinary capture
-    // that happens to have a small history score.
-    let promo_bonus = if is_promotion(m) {
-        let promoted = promotion_piece_type(m);
-        (see_value(promoted) - see_value(PAWN)) * mult
-    } else {
-        0
-    };
-
-    if target_pt == NO_PIECE_TYPE {
-        // En passant
-        if move_flags(m) == FLAG_EN_PASSANT {
-            return see_value(PAWN) * mult;
-        }
-        // Non-capture promotion: promo_bonus is the only contribution.
-        return promo_bonus;
-    }
-
-    let _attacker_pt = board.piece_type_at(from);
-
-    // MVV only (no LVA), multiplier SPSA-tunable via MVV_CAP_MULT (current default 28)
-    see_value(target_pt) * mult + promo_bonus
 }
 
 /// Thorough pseudo-legality check for TT moves and defensive PV validation.
@@ -1400,13 +1375,15 @@ impl QsCapturePicker {
                     let generated = self.moves.len;
                     let mut kept = 0usize;
                     let history = unsafe { &*self.history };
+                    let mvv_mult = crate::search::MVV_CAP_MULT.load(std::sync::atomic::Ordering::Relaxed);
+                    let us = board.side_to_move;
                     for i in 0..generated {
                         let m = self.moves.get(i);
                         if m == self.tt_move {
                             continue;
                         }
-                        let capt_hist = capt_hist_score_static(board, history, m);
-                        let cap_score = mvv_lva(board, m) + capt_hist * 5 / 4;
+                        let (capt_hist, mvv) = score_capture_parts(board, us, history, mvv_mult, m);
+                        let cap_score = mvv + capt_hist * 5 / 4;
                         self.moves.set(kept, m);
                         self.scores[kept].write(cap_score);
                         kept += 1;
@@ -1429,22 +1406,26 @@ impl QsCapturePicker {
 
     #[inline]
     fn pick_best(&mut self) -> Move {
-        let mut best_idx = self.index;
-        let mut best_score = unsafe { self.scores[self.index].assume_init() };
-        for i in (self.index + 1)..self.moves.len {
-            let s = unsafe { self.scores[i].assume_init() };
-            if s > best_score {
-                best_score = s;
-                best_idx = i;
+        let cur = self.index;
+        let len = self.moves.len.min(crate::movegen::MAX_MOVES);
+        let mut best_idx = cur;
+        unsafe {
+            let cur_score = self.scores.get_unchecked(cur).assume_init();
+            let mut best_score = cur_score;
+            for i in (cur + 1)..len {
+                let s = self.scores.get_unchecked(i).assume_init();
+                if s > best_score {
+                    best_score = s;
+                    best_idx = i;
+                }
             }
+            let mv = self.moves.get_unchecked(best_idx);
+            let cur_mv = self.moves.get_unchecked(cur);
+            self.moves.set_slot_unchecked(best_idx, cur_mv);
+            self.scores.get_unchecked_mut(best_idx).write(cur_score);
+            self.index = cur + 1;
+            mv
         }
-        if best_idx != self.index {
-            self.moves.swap(self.index, best_idx);
-            self.scores.swap(self.index, best_idx);
-        }
-        let mv = self.moves.get(self.index);
-        self.index += 1;
-        mv
     }
 }
 
@@ -1507,6 +1488,8 @@ impl QMovePicker {
         generate_captures_into(board, &mut self.moves);
 
         // Score moves: MVV-LVA + captHist for captures
+        let mvv_mult = crate::search::MVV_CAP_MULT.load(std::sync::atomic::Ordering::Relaxed);
+        let us = board.side_to_move;
         for i in 0..self.moves.len {
             let mv = self.moves.get(i);
             // Skip TT move in scoring (will be tried first)
@@ -1520,14 +1503,7 @@ impl QMovePicker {
             let flags = move_flags(mv);
 
             if target_pt != NO_PIECE_TYPE || flags == FLAG_EN_PASSANT {
-                // Capture: route through the SAME scorer main search uses
-                // (MVV-only ×MVV_CAP_MULT + captHist, no LVA term). The old QS
-                // fork used `victim*10 - attacker` MVV-LVA, left behind when
-                // main search dropped LVA (65dac27); captHist's relative weight
-                // was ~1.6× higher here. Unified per Stockfish, which
-                // use one capture scorer for both search and QS.
-                let mvv = mvv_lva(board, mv);
-                let capt_hist = capt_hist_score_static(board, history, mv);
+                let (capt_hist, mvv) = score_capture_parts(board, us, history, mvv_mult, mv);
                 self.scores[i].write(mvv + capt_hist);
             } else if is_promotion(mv) {
                 // Non-capture promotion: kept on its ORIGINAL see_value scale,
@@ -1558,24 +1534,27 @@ impl QMovePicker {
                 }
         }
 
-        while self.idx < self.moves.len {
-            // Selection sort: find best remaining
-            let mut best_idx = self.idx;
-            // SAFETY (both assume_init): generate_and_score wrote scores[i] for
-            // every i < moves.len; reads here stay within [idx..moves.len).
-            let mut best_score = unsafe { self.scores[self.idx].assume_init() };
-            for j in (self.idx + 1)..self.moves.len {
-                let s = unsafe { self.scores[j].assume_init() };
-                if s > best_score {
-                    best_score = s;
-                    best_idx = j;
+        let len = self.moves.len.min(crate::movegen::MAX_MOVES);
+        while self.idx < len {
+            let cur = self.idx;
+            let mv = unsafe {
+                let mut best_idx = cur;
+                let cur_score = self.scores.get_unchecked(cur).assume_init();
+                let mut best_score = cur_score;
+                for j in (cur + 1)..len {
+                    let s = self.scores.get_unchecked(j).assume_init();
+                    if s > best_score {
+                        best_score = s;
+                        best_idx = j;
+                    }
                 }
-            }
-            self.moves.swap(self.idx, best_idx);
-            self.scores.swap(self.idx, best_idx);
-
-            let mv = self.moves.get(self.idx);
-            self.idx += 1;
+                let mv = self.moves.get_unchecked(best_idx);
+                let cur_mv = self.moves.get_unchecked(cur);
+                self.moves.set_slot_unchecked(best_idx, cur_mv);
+                self.scores.get_unchecked_mut(best_idx).write(cur_score);
+                self.idx = cur + 1;
+                mv
+            };
 
             // Skip TT move (already tried)
             if mv == self.tt_move { continue; }

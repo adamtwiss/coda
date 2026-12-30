@@ -2059,6 +2059,12 @@ fn parse_option(tokens: &[&str], info: &mut SearchInfo, num_threads: &mut usize,
                         if pname.starts_with("LMR_C") || pname == "LMR_BASE_CENTI" {
                             crate::search::init_lmr();
                         }
+                        if pname == "QUIET_CHECK_BONUS"
+                            || pname == "OFFENSE_SCALE_PCT"
+                            || pname == "OFFENSE_MOVER_W_PCT"
+                        {
+                            crate::movepicker::init_offense_lift();
+                        }
                         println!("info string {} = {}", pname, clamped);
                     }
                     break;
