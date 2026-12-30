@@ -115,7 +115,7 @@ tunables!(
     // while changing nothing at all. Check the bucket before acting on a mover.
     (NMP_BASE_R_10X, 60, 20, 80, 15.0, true),
     (NMP_DEPTH_DIV_10X, 36, 10, 200, 15.0, true),
-    (NMP_EVAL_DIV, 51, 50, 400, 17.5, true),
+    (NMP_EVAL_DIV, 61, 50, 400, 17.5, true),
     (NMP_EVAL_MAX_10X, 35, 10, 60, 5.0, false),
     // Depth at/above which an NMP cutoff must be re-searched to verify it.
     // Must stay ABOVE the min-depth gate: if it sits below, every NMP cutoff
@@ -123,8 +123,8 @@ tunables!(
     // this depth the cutoff is taken unverified; above it the re-search acts
     // as the zugzwang guard.
     (RFP_DEPTH, 18, 2, 20, 2.0, true),
-    (RFP_MARGIN_IMP, 27, 0, 150, 6.0, true),
-    (RFP_MARGIN_NOIMP, 38, 0, 200, 7.5, true),
+    (RFP_MARGIN_IMP, 28, 0, 150, 6.0, true),
+    (RFP_MARGIN_NOIMP, 40, 0, 200, 7.5, true),
     // Root-depth-aware RFP relaxation (single-set, self-adapts STC<->LTC):
     // demand MORE static-eval confidence to RFP-cut as the OVERALL search
     // depth grows past RFP_ROOT_THRESH (diminishing-returns of depth — the
@@ -180,8 +180,8 @@ tunables!(
     // Futility margin: base + per-depth, compared against alpha at the
     // frontier. History adjusts the effective lmr_depth used here, so these
     // interact with the LMR history terms — retune the pair together.
-    (FUT_BASE, 88, 0, 200, 9.0, true),
-    (FUT_PER_DEPTH, 96, 40, 250, 10.5, true),
+    (FUT_BASE, 87, 0, 200, 9.0, true),
+    (FUT_PER_DEPTH, 97, 40, 250, 10.5, true),
     // Strong-history exemption for quiet futility: a quiet whose main history
     // exceeds this is never futility-pruned. It was the hardcoded literal 12000
     // sitting inside the gate at search.rs while every other term around it was
@@ -399,7 +399,7 @@ tunables!(
     // All-node LMR bump, in centi-ply; the all-node partner of the cut-node
     // bump below. Seeded at half a ply, midway between no bump and the flat +1
     // ply Coda used originally; placed by SPSA.
-    (LMR_ALLNODE_BUMP_CENTI, 54, 0, 100, 8.0, true),
+    (LMR_ALLNODE_BUMP_CENTI, 57, 0, 100, 8.0, true),
     // Cut-node LMR bump, in centi-ply. Cut nodes reduce by this amount
     // (plus a further ply with no TT move).
     (LMR_CUTNODE_BUMP_CENTI, 243, 100, 500, 40.0, true),
@@ -416,7 +416,7 @@ tunables!(
     // i.e. the same cp-per-ply exchange rate futility uses for its depth
     // margin. CAP bounds the term at one ply (LMR_SCALE) either way; its range
     // stops short of 0 so SPSA cannot silently disable the term.
-    (LMR_CHILD_EVAL_DIV, 97, 40, 400, 12.0, true),
+    (LMR_CHILD_EVAL_DIV, 98, 40, 400, 12.0, true),
     (LMR_CHILD_EVAL_CAP_CENTI, 101, 25, 200, 12.0, true),
     // Clock-keyed: LMR_TTALPHA_CENTI is the deep (root depth >= 17) value, the LTC walk #3709's 25; the
     // shallow value (root depth <= 14) is the STC walk #3701's 36 — see clock_blend.
@@ -502,7 +502,7 @@ tunables!(
     // depth, so measure with the TT warm or the answer inverts.
     (LMR_ROOT_THRESH, 15, 6, 30, 1.5, false),
     (LMR_ROOT_COEF_10X, 4, 0, 800, 40.0, true),
-    (BAD_NOISY_MARGIN, 85, 30, 150, 6.0, true),
+    (BAD_NOISY_MARGIN, 83, 30, 150, 6.0, true),
     // BNFP optimistic-gain credit. The bound credits the captured piece at
     // VICTIM_PCT% of its eval-unit value, i.e. see_value(victim) bridged by
     // SEE_MATERIAL_SCALE exactly as the QS delta prune does, so the term is in
@@ -516,7 +516,7 @@ tunables!(
     // 16384 / 886 = 18.5 -> 18 makes a maxed-out history worth about one minor
     // (and a fully negative one take about one minor off the bound).
     (BNFP_CAPT_HIST_DIV, 19, 6, 60, 3.0, true),
-    (PROBCUT_MARGIN, 167, 80, 300, 11.0, true),
+    (PROBCUT_MARGIN, 169, 80, 300, 11.0, true),
     // ProbCut margin reduction when improving (Stockfish/Alexandria shape):
     // improving positions verify against a lower beta, non-improving nodes
     // keep the safer base margin. Effective improving margin is
@@ -528,8 +528,8 @@ tunables!(
     (PROBCUT_ROOT_THRESH, 17, 8, 28, 1.5, true),
     (PROBCUT_ROOT_FADE_10X, 44, 10, 120, 10.0, true),
     (PROBCUT_ROOT_MARGIN, 74, 0, 120, 8.0, false),
-    (HINDSIGHT_THRESH, 126, 50, 400, 17.5, true),
-    (QS_DELTA_MARGIN, 360, 100, 500, 20.0, true),
+    (HINDSIGHT_THRESH, 124, 50, 400, 17.5, true),
+    (QS_DELTA_MARGIN, 367, 100, 500, 20.0, true),
     // Cap on captures actually SEARCHED in qsearch (delta/SEE-pruned moves
     // are not charged against it). Counting pruned moves here would let SPSA
     // detune the cap to near-off, which is what an earlier counting bug did.
@@ -583,7 +583,7 @@ tunables!(
     // continuation entry when the TT score cuts the node. This update runs on
     // every TT cutoff with no search of our own behind it, and the full malus
     // lost Elo here (#2316). Seeded midway between none and full; placed by SPSA.
-    (TTCUT_MALUS_PCT, 49, 0, 100, 8.0, true),
+    (TTCUT_MALUS_PCT, 48, 0, 100, 8.0, true),
     (CAP_HIST_MALUS_MULT, 295, 50, 900, 40.0, true),
     (CAP_HIST_MALUS_BASE, 26, 0, 400, 25.0, false),
     (CAP_HIST_MALUS_MAX, 2339, 500, 4000, 175.0, true),
@@ -620,7 +620,7 @@ tunables!(
     //
     // TRIPLE extension is intentionally NOT part of this shape — it has been
     // tested for Coda's regime and the signal was not there.
-    (DEXT_MARGIN_PV, 170, 50, 400, 15.0, false),
+    (DEXT_MARGIN_PV, 178, 50, 400, 15.0, false),
     (DEXT_MARGIN_QUIET, 17, 0, 100, 4.0, false),
     (DEXT_MARGIN_CORR, 17, 0, 64, 3.0, true),
     (DEXT_MARGIN_BASE, 29, -50, 150, 6.0, true),
@@ -797,7 +797,7 @@ tunables!(
     // search margin is calibrated to the production net's scale. This knob
     // rescales a candidate onto that scale so a net-vs-net SPRT measures the
     // net rather than its units. 100 = off.
-    (EVAL_SCALE_PCT, 98, 50, 200, 5.0, false),
+    (EVAL_SCALE_PCT, 91, 50, 200, 5.0, false),
     // Piece count at or below which the search runs in threat-REFRESH mode:
     // no per-move delta generation, and the accumulator re-enumerates from the
     // board instead of replaying delta edges.
@@ -833,15 +833,16 @@ tunables!(
     // scale needs this moved with it. Non-core, but it carries loose-knob
     // gradient noise — exclude it from full sweeps if it destabilises
     // neighbours.
-    (SEE_MATERIAL_SCALE, 213, 30, 300, 13.5, false),
+    (SEE_MATERIAL_SCALE, 222, 30, 300, 13.5, false),
     // Drawishness of small edges as the board empties, see `scale_by_men`.
     // Fitted to the results of 20,029 Coda self-play games (OB #4689, 240k
     // quiet positions, scored by net F0069DCC): logistic regression of the
     // result on the net score gives 2.4% per man off the board, half of it
-    // gone at a score of 240. Defaults are the fit. PER_MAN is in 1/1000 and
+    // gone at a score of 240. Defaults are that fit after an SPSA run together
+    // with the eval margins (#5666: 24 -> 24, 240 -> 233). PER_MAN is in 1/1000 and
     // must stay below 1000/30, where the scale would change sign.
     (MEN_SCALE_PER_MAN, 24, 0, 33, 2.0, false),
-    (MEN_SCALE_FADE, 240, 50, 1000, 30.0, false),
+    (MEN_SCALE_FADE, 233, 50, 1000, 30.0, false),
 );
 
 // Demoted loose knobs: cross-tune analysis found SPSA drift dominating signal
