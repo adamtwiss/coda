@@ -846,14 +846,21 @@ tunables!(
     // from deltas that were never generated would silently corrupt the
     // accumulator. 0 = off.
     (THREAT_REFRESH_PIECE_MAX, 12, 0, 32, 2.0, false),
-    // Fail-low prior-countermove cont-hist bonus, % of history_bonus(depth)
-    // (SF fail-low history harvesting).
+    // Fail-low credit to the opponent's quiet move (`credit_prior_move`), as a
+    // percentage of its size, per table: the reply context one ply before it,
+    // the older contexts, main history and pawn history. The last three start
+    // at half the tuned one-ply share.
     (FAIL_LOW_PREV_BONUS_PCT, 64, 0, 150, 15.0, false),
-    // The same bonus for that move's older continuation plies (2, 4 and 6
-    // before it) and for its pawn-history entry. 0 = off; negative values are
-    // allowed so that SPSA can measure the slope at 0.
-    (FAIL_LOW_OLDER_PCT, 2, -100, 150, 12.0, false),
-    (FAIL_LOW_PAWN_PCT, 4, -100, 150, 12.0, false),
+    (FAIL_LOW_OLDER_PCT, 32, 0, 150, 12.0, false),
+    (FAIL_LOW_MAIN_PCT, 32, 0, 150, 12.0, false),
+    (FAIL_LOW_PAWN_PCT, 32, 0, 150, 12.0, false),
+    // Size of the credit. EVAL_CP: every this many cp the score fell short of
+    // the static eval counts as one more ply of depth; starts at FUT_PER_DEPTH,
+    // what quiet futility already charges per ply. SIBLING_PCT: extra credit
+    // per move the parent searched before this one; the round start value
+    // doubles the credit after 25 moves.
+    (FAIL_LOW_EVAL_CP, 93, 20, 400, 20.0, false),
+    (FAIL_LOW_SIBLING_PCT, 4, 0, 30, 2.0, false),
     // Cross-MOVE score-trend TM coefficient (×1e-4). Folds the deterioration
     // across MOVES (prev-`go` final score − current running score) into the
     // score-trend multiplier, giving more time when the position has been
@@ -1279,6 +1286,11 @@ pub struct PlyState {
     pub moved_piece: u8, // Piece 0..11, NO_PIECE (12) = none/null
     pub moved_to: u8,
     pub tt_pv: bool,
+    /// Main-history threat bits of the move in `moved_piece` (from-square
+    /// attacked = 1, to-square attacked = 2), so a child can find its entry.
+    pub moved_threats: u8,
+    /// Moves searched at this ply before the one in `moved_piece`.
+    pub moves_before: u8,
 }
 
 const _: () = assert!(std::mem::size_of::<PlyState>() == 64);
@@ -1296,6 +1308,8 @@ impl PlyState {
         moved_piece: NO_PIECE,
         moved_to: 0,
         tt_pv: false,
+        moved_threats: 0,
+        moves_before: 0,
     };
 }
 
@@ -7293,6 +7307,11 @@ let singular_beta = tt_score_local - depth;
                 n_captures_tried += 1;
             }
 
+        // For the child's fail-low credit.
+        info.ply_state[ply_u].moved_threats =
+            ((enemy_attacks >> from) & 1) as u8 | (((enemy_attacks >> to) & 1) as u8) << 1;
+        info.ply_state[ply_u].moves_before = (quiets_count + n_captures_tried).saturating_sub(1) as u8;
+
         // Late Move Reductions (LMR) + Principal Variation Search (PVS)
         let mut reduction = 0i32;
         // Explicit `move_count > 1 && mv != tt_move` guards (defensive,
@@ -7992,64 +8011,24 @@ let singular_beta = tt_score_local - depth;
         }
     }
 
-    // Fail-low prior-countermove bonus (SF technique, simplified core).
-    // When this node fails low with NO best move, the opponent's previous
-    // quiet move "worked" — credit it in the cont-hist context of our move
-    // before that, so the PARENT tries better siblings sooner. All-nodes are
-    // the majority class in a big tree, and without this the search learns
-    // nothing from them (history updates would fire only on beta cutoffs and
-    // TT cutoffs). Indexing mirrors the TT-cutoff cont-hist malus site
-    // (moved_piece_stack, pre-move pieces).
-    // NOTE: SF's gate fires only when no move raised alpha
-    // (they set their best-move only on alpha raises). Coda tracks a fail-soft
-    // best_move below alpha too, so the equivalent condition here is the
-    // fail-low bound itself, NOT best_move == NO_MOVE (which never holds).
+    // Fail-low credit: when no move here beats alpha, the opponent's quiet move
+    // that led here worked, so it earns history. Beta cutoffs only credit it
+    // once the parent finishes, and never when a reduced search is overturned.
+    //
+    // The size mirrors the beta-cutoff bonus below alpha instead of above
+    // beta. There, a score above the static eval and a long list of siblings
+    // both raise the bonus; here, a score below the static eval counts as extra
+    // depth, and so does each move the parent had to try first. Either way the
+    // tables learn most from the moves they (or the eval) had misjudged.
+    //
+    // Coda is fail-soft and keeps a best_move below alpha, so the test is the
+    // bound itself, not best_move == NO_MOVE.
     if best_score <= alpha_orig
         && info.ply_state[ply_u].excluded_move == NO_MOVE
         && !info.stop.load(Ordering::Relaxed)
-        && ply_u >= 2
+        && ply_u >= 1
     {
-        let stack_len = board.undo_stack.len();
-        if stack_len >= 2 {
-            let opp_undo = &board.undo_stack[stack_len - 1];
-            let our_undo = &board.undo_stack[stack_len - 2];
-            if opp_undo.mv != NO_MOVE && opp_undo.captured == NO_PIECE_TYPE
-                && our_undo.mv != NO_MOVE
-            {
-                let opp_gp = info.ply_state[ply_u - 1].moved_piece as usize;
-                let our_gp = info.ply_state[ply_u - 2].moved_piece as usize;
-                let opp_to = info.ply_state[ply_u - 1].moved_to as usize;
-                let our_to = info.ply_state[ply_u - 2].moved_to as usize;
-                if opp_gp < crate::movepicker::CONT_PLANES
-                    && our_gp < crate::movepicker::CONT_PLANES
-                    && opp_to < 64 && our_to < 64
-                {
-                    let full_bonus = history_bonus(depth);
-                    History::update_shared_cont(
-                        &info.cont.t[our_gp][our_to][opp_gp][opp_to],
-                        full_bonus * tp(&FAIL_LOW_PREV_BONUS_PCT) / 100,
-                    );
-                    let older = tp(&FAIL_LOW_OLDER_PCT);
-                    if older != 0 {
-                        // Plies 2, 4 and 6 before the opponent's move.
-                        for off in [3usize, 5, 7] {
-                            if ply_u < off { break; }
-                            let prior = &info.ply_state[ply_u - off];
-                            let (p, t) = (prior.moved_piece as usize, prior.moved_to as usize);
-                            if p < crate::movepicker::CONT_PLANES && t < 64 {
-                                History::update_shared_cont(&info.cont.t[p][t][opp_gp][opp_to], full_bonus * older / 100);
-                            }
-                        }
-                    }
-                    // A pawn move changed the pawn key, so this node's row is
-                    // not the one the move was scored from; skip it.
-                    let pawn_pct = tp(&FAIL_LOW_PAWN_PCT);
-                    if pawn_pct != 0 && opp_gp % 6 != PAWN as usize {
-                        update_pawn_hist(&mut info.pawn_hist[ph_idx][opp_gp][opp_to], full_bonus * pawn_pct / 100);
-                    }
-                }
-            }
-        }
+        credit_prior_move(info, board, ply_u, ph_idx, depth, if in_check { 0 } else { static_eval - best_score });
     }
 
     // Update pawn-hash correction history when we have a reliable score.
@@ -8160,6 +8139,45 @@ fn update_cont_history_shared(info: &SearchInfo, ply_u: usize, piece: usize, to:
         if let Some((entry, cur_cont, learn)) = *cell {
             entry.store((cur_cont + delta * learn / 100).clamp(-32000, 32000) as i16, Ordering::Relaxed);
         }
+    }
+}
+
+/// Credit the opponent's quiet move that led to this node failing low.
+/// `shortfall` is how far the score came in below the static eval, in cp.
+fn credit_prior_move(info: &mut SearchInfo, board: &Board, ply_u: usize, ph_idx: usize, depth: i32, shortfall: i32) {
+    let Some(undo) = board.undo_stack.last() else { return };
+    let mv = undo.mv;
+    if mv == NO_MOVE || undo.captured != NO_PIECE_TYPE || is_promotion(mv) {
+        return;
+    }
+    let prior = info.ply_state[ply_u - 1];
+    let (piece, to) = (prior.moved_piece as usize, prior.moved_to as usize);
+    if piece >= crate::movepicker::CONT_PLANES || to >= 64 {
+        return;
+    }
+    let surprise = shortfall.max(0) / tp(&FAIL_LOW_EVAL_CP);
+    let base = history_bonus(depth + surprise);
+    let credit = base + base * prior.moves_before as i32 * tp(&FAIL_LOW_SIBLING_PCT) / 100;
+
+    // The continuation contexts the move was ordered by: 1, 2, 4 and 6 plies
+    // before it.
+    for (off, share) in [(2usize, &FAIL_LOW_PREV_BONUS_PCT), (3, &FAIL_LOW_OLDER_PCT), (5, &FAIL_LOW_OLDER_PCT), (7, &FAIL_LOW_OLDER_PCT)] {
+        if ply_u < off {
+            break;
+        }
+        let context = &info.ply_state[ply_u - off];
+        let (p, t) = (context.moved_piece as usize, context.moved_to as usize);
+        if p < crate::movepicker::CONT_PLANES && t < 64 {
+            History::update_shared_cont(&info.cont.t[p][t][piece][to], credit * tp(share) / 100);
+        }
+    }
+    let from = move_from(mv);
+    let threats = ((prior.moved_threats & 1) as u64) << from | ((prior.moved_threats >> 1) as u64) << to;
+    History::update_history(info.history.main_entry(from, to as u8, threats), credit * tp(&FAIL_LOW_MAIN_PCT) / 100);
+    // A pawn move changed the pawn key, so this node's row is not the one the
+    // move was scored from; skip it.
+    if piece % 6 != PAWN as usize {
+        update_pawn_hist(&mut info.pawn_hist[ph_idx][piece][to], credit * tp(&FAIL_LOW_PAWN_PCT) / 100);
     }
 }
 
