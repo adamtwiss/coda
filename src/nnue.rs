@@ -7523,9 +7523,10 @@ unsafe fn finny_batch_apply_neon(
 }
 
 
-/// Count total pieces on the board.
+/// Count total pieces on the board (maintained incrementally on `Board`).
+#[inline(always)]
 pub fn piece_count(board: &Board) -> u32 {
-    popcount(board.occupied())
+    board.piece_count as u32
 }
 
 // Binary read helpers
