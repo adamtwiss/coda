@@ -180,14 +180,14 @@ tunables!(
     // Futility margin: base + per-depth, compared against alpha at the
     // frontier. History adjusts the effective lmr_depth used here, so these
     // interact with the LMR history terms — retune the pair together.
-    (FUT_BASE, 88, 0, 200, 9.0, true),
-    (FUT_PER_DEPTH, 96, 40, 250, 10.5, true),
+    (FUT_BASE, 83, 0, 200, 9.0, true),
+    (FUT_PER_DEPTH, 93, 40, 250, 10.5, true),
     // Strong-history exemption for quiet futility: a quiet whose main history
     // exceeds this is never futility-pruned. It was the hardcoded literal 12000
     // sitting inside the gate at search.rs while every other term around it was
     // SPSA-tunable -- so SPSA has been optimising a formula with one frozen
     // input. Exposing it costs nothing and is behaviour-identical at 12000.
-    (FUT_HIST_EXEMPT, 12072, 2000, 16384, 900.0, true),
+    (FUT_HIST_EXEMPT, 12856, 2000, 16384, 900.0, true),
     // Non-core: near-inert in warm-TT games (dead-knob audit 2026-09-24).
     // One SPSA step either way changes under 0.04% of futility prunes, so
     // in core SPSA it would only add gradient noise. Kept at its value.
@@ -378,7 +378,7 @@ tunables!(
     // quiet history to produce an equivalent reduction magnitude. Both are
     // continuous (`R -= hist / DIV`), not stepped.
     (LMR_HIST_DIV_CAP, 3364, 1000, 20000, 1500.0, true),
-    (LMR_C_QUIET, 191, 40, 300, 13.0, true),
+    (LMR_C_QUIET, 204, 40, 300, 13.0, true),
     (LMR_C_CAP, 257, 80, 350, 12.5, true),
     // Capture-LMR victim relief, in centi-ply per pawn (100 SEE units) of
     // victim value ABOVE a pawn: `R -= (see_value(victim) - see_value(PAWN))
@@ -454,7 +454,7 @@ tunables!(
     // Late move pruning: quiets searched before the cutoff, on the shape
     // `(BASE + d²·DEPTH) / (2 - improving)`. BASE dominates at shallow depth
     // and sets how many quiets survive at d=1.
-    (LMP_BASE_10X, 57, 10, 150, 20.0, true),
+    (LMP_BASE_10X, 55, 10, 150, 20.0, true),
     // Endgame endpoint of LMP_BASE_10X (the middlegame endpoint), blended on
     // `phase_material` via PHASE_MAT_LO/HI. The blend runs on the raw _10X
     // values and then takes the same rounding as `tp10`, so with END == mid
@@ -570,8 +570,8 @@ tunables!(
     // Max 4 = that refusal margin (one contradiction then reopens the slot);
     // 0 disables the mechanism.
     (TT_CONTRA_DECAY, 1, 0, 4, 0.5, false),
-    (HIST_BONUS_MULT, 236, 50, 400, 17.5, true),
-    (HIST_BONUS_MAX, 1809, 500, 3000, 125.0, true),
+    (HIST_BONUS_MULT, 228, 50, 400, 17.5, true),
+    (HIST_BONUS_MAX, 1852, 500, 3000, 125.0, true),
     // History bonus uses the offset shape `clamp(0, MAX, MULT*d - OFFSET)`
     // rather than `min(MAX, MULT*d)`. Without the offset the formula
     // saturates early and d=5 and d=10 earn the same bonus; the offset buys
@@ -585,7 +585,7 @@ tunables!(
     // engine-specific and only discoverable by tuning.
     (HIST_MALUS_MULT, 498, 50, 900, 40.0, true),
     (HIST_MALUS_OFFSET, 31, 0, 400, 25.0, false),
-    (HIST_MALUS_MAX, 1107, 500, 4000, 175.0, true),
+    (HIST_MALUS_MAX, 955, 500, 4000, 175.0, true),
     // Percent of history_malus() charged to the opponent's quiet move's
     // continuation entry when the TT score cuts the node. This update runs on
     // every TT cutoff with no search of our own behind it, and the full malus
@@ -739,36 +739,36 @@ tunables!(
     // table and by ~2650 units in main history, so 30 weighs the two equally.
     // Futility seed: neutral, half of the expected change.
     (FUT_GAIN_PCT, 50, 0, 200, 12.0, false),
-    (QUIET_GAIN_MULT, 30, 0, 200, 10.0, false),
+    (QUIET_GAIN_MULT, 38, 0, 200, 10.0, false),
     // Quiet move ordering: weight of each continuation ply and of pawn history,
     // in percent of main history's. Percentages, so that small steps change the
     // score (whole-number weights cannot be tuned finely).
-    (ORDER_CONT1_PCT, 200, 0, 600, 25.0, false),
-    (ORDER_CONT2_PCT, 200, 0, 600, 25.0, false),
-    (ORDER_CONT4_PCT, 100, 0, 600, 20.0, false),
-    (ORDER_CONT6_PCT, 100, 0, 600, 20.0, false),
-    (ORDER_PAWN_PCT, 200, 0, 600, 25.0, false),
+    (ORDER_CONT1_PCT, 171, 0, 600, 25.0, false),
+    (ORDER_CONT2_PCT, 190, 0, 600, 25.0, false),
+    (ORDER_CONT4_PCT, 117, 0, 600, 20.0, false),
+    (ORDER_CONT6_PCT, 101, 0, 600, 20.0, false),
+    (ORDER_PAWN_PCT, 218, 0, 600, 25.0, false),
     // Quiet reductions: weights in the history score LMR_HIST_DIV divides.
-    (LMR_MAIN_PCT, 200, 0, 600, 20.0, false),
-    (LMR_CONT1_PCT, 100, 0, 600, 15.0, false),
-    (LMR_CONT2_PCT, 50, 0, 600, 12.0, false),
-    (LMR_PAWN_PCT, 100, 0, 600, 15.0, false),
+    (LMR_MAIN_PCT, 203, 0, 600, 20.0, false),
+    (LMR_CONT1_PCT, 101, 0, 600, 15.0, false),
+    (LMR_CONT2_PCT, 47, 0, 600, 12.0, false),
+    (LMR_PAWN_PCT, 101, 0, 600, 15.0, false),
     // Quiet futility: weights of ply-1 continuation and pawn history next to
     // main history (100) in the margin and in the strong-history exemption.
     // 0 = main history alone. Negative values are allowed so that SPSA can
     // measure the slope at 0.
-    (FUT_CONT1_PCT, 0, -100, 300, 15.0, false),
-    (FUT_PAWN_PCT, 0, -100, 300, 15.0, false),
+    (FUT_CONT1_PCT, 3, -100, 300, 15.0, false),
+    (FUT_PAWN_PCT, -11, -100, 300, 15.0, false),
     // How much of an update each continuation ply and pawn history receive.
-    (LEARN_CONT1_PCT, 100, 0, 300, 12.0, false),
+    (LEARN_CONT1_PCT, 107, 0, 300, 12.0, false),
     (LEARN_CONT2_PCT, 100, 0, 300, 12.0, false),
-    (LEARN_CONT4_PCT, 100, 0, 300, 12.0, false),
-    (LEARN_CONT6_PCT, 100, 0, 300, 12.0, false),
-    (LEARN_PAWN_PCT, 100, 0, 300, 12.0, false),
+    (LEARN_CONT4_PCT, 103, 0, 300, 12.0, false),
+    (LEARN_CONT6_PCT, 97, 0, 300, 12.0, false),
+    (LEARN_PAWN_PCT, 107, 0, 300, 12.0, false),
     // Share of each history table kept from one `go` to the next.
-    (KEEP_MAIN_PCT, 80, 0, 100, 6.0, false),
+    (KEEP_MAIN_PCT, 79, 0, 100, 6.0, false),
     (KEEP_CONT_PCT, 80, 0, 100, 6.0, false),
-    (KEEP_PAWN_PCT, 80, 0, 100, 6.0, false),
+    (KEEP_PAWN_PCT, 77, 0, 100, 6.0, false),
     (KNIGHT_FORK_BONUS, 8720, 0, 20000, 1000.0, false),
     // Threat ordering lift for a quiet that lands attacking an enemy
     // non-pawn piece: QUIET_CHECK_BONUS * SCALE/100 * t / (t + m*W/100),
@@ -848,12 +848,12 @@ tunables!(
     (THREAT_REFRESH_PIECE_MAX, 12, 0, 32, 2.0, false),
     // Fail-low prior-countermove cont-hist bonus, % of history_bonus(depth)
     // (SF fail-low history harvesting).
-    (FAIL_LOW_PREV_BONUS_PCT, 60, 0, 150, 15.0, false),
+    (FAIL_LOW_PREV_BONUS_PCT, 64, 0, 150, 15.0, false),
     // The same bonus for that move's older continuation plies (2, 4 and 6
     // before it) and for its pawn-history entry. 0 = off; negative values are
     // allowed so that SPSA can measure the slope at 0.
-    (FAIL_LOW_OLDER_PCT, 0, -100, 150, 12.0, false),
-    (FAIL_LOW_PAWN_PCT, 0, -100, 150, 12.0, false),
+    (FAIL_LOW_OLDER_PCT, 2, -100, 150, 12.0, false),
+    (FAIL_LOW_PAWN_PCT, 4, -100, 150, 12.0, false),
     // Cross-MOVE score-trend TM coefficient (×1e-4). Folds the deterioration
     // across MOVES (prev-`go` final score − current running score) into the
     // score-trend multiplier, giving more time when the position has been
