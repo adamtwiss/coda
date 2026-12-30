@@ -740,13 +740,35 @@ tunables!(
     // Futility seed: neutral, half of the expected change.
     (FUT_GAIN_PCT, 50, 0, 200, 12.0, false),
     (QUIET_GAIN_MULT, 30, 0, 200, 10.0, false),
-    // Continuation-history weight in quiet move ordering. Range runs to 0 so
-    // SPSA can disable the term entirely rather than pinning at a floor.
-    (CONT_HIST_MULT_10X, 20, 0, 80, 15.0, true),
-    // Pawn-history weight in quiet move ordering, relative to main/cont/etc.
-    // core: false — not yet validated Elo-positive, so kept out of --core to
-    // avoid contributing loose-knob false gradients to the sweep.
-    (PAWN_HIST_MULT_10X, 17, 0, 80, 10.0, false),
+    // Quiet move ordering: weight of each continuation ply and of pawn history,
+    // in percent of main history's. Percentages, so that small steps change the
+    // score (whole-number weights cannot be tuned finely).
+    (ORDER_CONT1_PCT, 200, 0, 600, 25.0, false),
+    (ORDER_CONT2_PCT, 200, 0, 600, 25.0, false),
+    (ORDER_CONT4_PCT, 100, 0, 600, 20.0, false),
+    (ORDER_CONT6_PCT, 100, 0, 600, 20.0, false),
+    (ORDER_PAWN_PCT, 200, 0, 600, 25.0, false),
+    // Quiet reductions: weights in the history score LMR_HIST_DIV divides.
+    (LMR_MAIN_PCT, 200, 0, 600, 20.0, false),
+    (LMR_CONT1_PCT, 100, 0, 600, 15.0, false),
+    (LMR_CONT2_PCT, 50, 0, 600, 12.0, false),
+    (LMR_PAWN_PCT, 100, 0, 600, 15.0, false),
+    // Quiet futility: weights of ply-1 continuation and pawn history next to
+    // main history (100) in the margin and in the strong-history exemption.
+    // 0 = main history alone. Negative values are allowed so that SPSA can
+    // measure the slope at 0.
+    (FUT_CONT1_PCT, 0, -100, 300, 15.0, false),
+    (FUT_PAWN_PCT, 0, -100, 300, 15.0, false),
+    // How much of an update each continuation ply and pawn history receive.
+    (LEARN_CONT1_PCT, 100, 0, 300, 12.0, false),
+    (LEARN_CONT2_PCT, 100, 0, 300, 12.0, false),
+    (LEARN_CONT4_PCT, 100, 0, 300, 12.0, false),
+    (LEARN_CONT6_PCT, 100, 0, 300, 12.0, false),
+    (LEARN_PAWN_PCT, 100, 0, 300, 12.0, false),
+    // Share of each history table kept from one `go` to the next.
+    (KEEP_MAIN_PCT, 80, 0, 100, 6.0, false),
+    (KEEP_CONT_PCT, 80, 0, 100, 6.0, false),
+    (KEEP_PAWN_PCT, 80, 0, 100, 6.0, false),
     (KNIGHT_FORK_BONUS, 8720, 0, 20000, 1000.0, false),
     // Threat ordering lift for a quiet that lands attacking an enemy
     // non-pawn piece: QUIET_CHECK_BONUS * SCALE/100 * t / (t + m*W/100),
@@ -827,6 +849,11 @@ tunables!(
     // Fail-low prior-countermove cont-hist bonus, % of history_bonus(depth)
     // (SF fail-low history harvesting).
     (FAIL_LOW_PREV_BONUS_PCT, 60, 0, 150, 15.0, false),
+    // The same bonus for that move's older continuation plies (2, 4 and 6
+    // before it) and for its pawn-history entry. 0 = off; negative values are
+    // allowed so that SPSA can measure the slope at 0.
+    (FAIL_LOW_OLDER_PCT, 0, -100, 150, 12.0, false),
+    (FAIL_LOW_PAWN_PCT, 0, -100, 150, 12.0, false),
     // Cross-MOVE score-trend TM coefficient (×1e-4). Folds the deterioration
     // across MOVES (prev-`go` final score − current running score) into the
     // score-trend multiplier, giving more time when the position has been
@@ -1028,7 +1055,7 @@ pub fn should_instant_reply(
 
 /// Get a tunable parameter value (inline for hot paths)
 #[inline(always)]
-fn tp(param: &AtomicI32) -> i32 {
+pub fn tp(param: &AtomicI32) -> i32 {
     param.load(Ordering::Relaxed)
 }
 
@@ -3303,7 +3330,7 @@ pub(crate) fn seed_helper_from_main(helper: &mut SearchInfo, main: &SearchInfo) 
 
 /// Per-`go` refresh of a reused pool worker (Stage 2 — SMP diversity). Unlike
 /// the seed, the worker KEEPS its own move-ordering `history` across `go`s and
-/// AGES it (same ×4/5 decay main applies at search start) instead of recopying
+/// AGES it (the same KEEP_MAIN_PCT decay main applies at search start) instead of recopying
 /// main's. Over successive moves each worker's history diverges from main's and
 /// from the other workers', which is the Lazy-SMP search-diversity source Coda
 /// previously threw away by rebuilding a fresh helper every move. Eval-side
@@ -3330,7 +3357,7 @@ fn root_moves(board: &Board, info: &SearchInfo) -> crate::movegen::MoveList {
 
 pub(crate) fn refresh_helper_per_go(helper: &mut SearchInfo, main: &SearchInfo) {
     refresh_helper_common(helper, main);
-    helper.history.age(4, 5);
+    helper.history.age(tp(&KEEP_MAIN_PCT), 100);
     // cont is shared; main ages it once per go, helpers must not age it again.
 }
 
@@ -4363,20 +4390,20 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
         }
     }
 
-    // Age history tables (×0.80) to preserve useful move ordering from prior searches.
+    // Age history tables (KEEP_*_PCT) to preserve useful move ordering from prior searches.
     // Correction history PERSISTS across `go` (cleared on ucinewgame only, in
     // uci.rs) — as it does in every engine surveyed. This only pays off given
     // the full-error corrhist updates: under a tight error pre-clamp the table
     // converges too slowly for persistence to matter, but with them each move
     // starts from a warm eval calibration.
-    info.history.age(4, 5);
-    info.cont.age(4, 5);
+    info.history.age(tp(&KEEP_MAIN_PCT), 100);
+    info.cont.age(tp(&KEEP_CONT_PCT), 100);
     info.stats = PruneStats::default();
-    // Age pawn history (×0.80, matching main/capture history aging)
+    let keep_pawn = tp(&KEEP_PAWN_PCT);
     for entry in info.pawn_hist.iter_mut() {
         for piece in entry.iter_mut() {
             for val in piece.iter_mut() {
-                *val = (*val as i32 * 4 / 5) as i16;
+                *val = (*val as i32 * keep_pawn / 100) as i16;
             }
         }
     }
@@ -6922,14 +6949,24 @@ fn negamax(
                         && lmr_d <= tp(&FUT_LMR_DEPTH)
                     {
                         let main_hist = info.history.main_score(from, to, enemy_attacks);
-                        let hist_adj = main_hist / 128;
+                        let fut_piece = go_piece(board.piece_at(from));
+                        let mut quiet_hist = main_hist;
+                        let (c1_pct, pawn_pct) = (tp(&FUT_CONT1_PCT), tp(&FUT_PAWN_PCT));
+                        if c1_pct != 0 && prev_piece_for_cont < crate::movepicker::CONT_PLANES {
+                            quiet_hist += info.cont.t[prev_piece_for_cont][prev_to_for_cont as usize][fut_piece][to as usize]
+                                .load(Ordering::Relaxed) as i32 * c1_pct / 100;
+                        }
+                        if pawn_pct != 0 {
+                            quiet_hist += info.pawn_hist[ph_idx][fut_piece][to as usize] as i32 * pawn_pct / 100;
+                        }
+                        let hist_adj = quiet_hist / 128;
                         let threats_adj = any_threat_count * tp(&FUT_THREATS_MARGIN);
                         let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d * tp(&FUT_PER_DEPTH));
-                        let gain_adj = info.history.eval_gain[go_piece(board.piece_at(from))][to as usize] as i32
+                        let gain_adj = info.history.eval_gain[fut_piece][to as usize] as i32
                             * tp(&FUT_GAIN_PCT) / 1600;
                         let futility_value = static_eval + tp(&FUT_BASE) + lmr_d * tp(&FUT_PER_DEPTH)
                             + hist_adj + threats_adj + gain_adj - mc_adj;
-                        if futility_value <= alpha && main_hist < tp(&FUT_HIST_EXEMPT) && !board.gives_direct_check(mv) {
+                        if futility_value <= alpha && quiet_hist < tp(&FUT_HIST_EXEMPT) && !board.gives_direct_check(mv) {
                             trace_gate!(info, board.hash, ply, mv, "futility", depth, move_count);
                             info.stats.futility_prunes += 1;
                             continue;
@@ -7370,21 +7407,22 @@ let singular_beta = tt_score_local - depth;
                 }
 
                 // Continuous history adjustment: good history reduces less, bad more
-                // Uses main history + ply-1 + ply-2 continuation history (consensus).
-                // Ply-2 weighted at half to avoid over-scaling the total.
-                // Main history carries twice the weight of a single
-                // continuation ply, since it aggregates over every context
+                // Main history, continuation plies 1 and 2 and pawn history,
+                // weighted by LMR_*_PCT. Main history carries twice the weight
+                // of ply 1 by default, since it aggregates over every context
                 // rather than one specific predecessor.
-                let mut hist_score = info.history.main_score(from, to, enemy_attacks) * 2;
+                let mut hist_score = info.history.main_score(from, to, enemy_attacks) * tp(&LMR_MAIN_PCT) / 100;
                 if moved_piece != NO_PIECE {
                     let gp = go_piece(moved_piece);
                     if prev_piece_for_cont < crate::movepicker::CONT_PLANES {
-                        hist_score += info.cont.t[prev_piece_for_cont][prev_to_for_cont as usize][gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32;
+                        hist_score += info.cont.t[prev_piece_for_cont][prev_to_for_cont as usize][gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32
+                            * tp(&LMR_CONT1_PCT) / 100;
                     }
                     if prev2_piece_for_cont < crate::movepicker::CONT_PLANES {
-                        hist_score += info.cont.t[prev2_piece_for_cont][prev2_to_for_cont as usize][gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32 / 2;
+                        hist_score += info.cont.t[prev2_piece_for_cont][prev2_to_for_cont as usize][gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32
+                            * tp(&LMR_CONT2_PCT) / 100;
                     }
-                    hist_score += info.pawn_hist[ph_idx][gp][to as usize] as i32;
+                    hist_score += info.pawn_hist[ph_idx][gp][to as usize] as i32 * tp(&LMR_PAWN_PCT) / 100;
                 }
                 // CONTINUOUS: sub-ply history adjustment (a +8000 history at
                 // DIV=12000 now subtracts 0.67 ply instead of 0).
@@ -7789,10 +7827,7 @@ let singular_beta = tt_score_local - depth;
                             let gp = go_piece(moved_piece);
                             let main_score_v = info.history.main_score(from, to, enemy_attacks);
                             update_cont_history_shared(info, ply_u, gp, to as usize, main_score_v, bonus);
-                            let v = info.pawn_hist[ph_idx][gp][to as usize] as i32;
-                            let clamped = bonus.clamp(-16384, 16384);
-                            let new_v = v + clamped - v * clamped.abs() / 16384;
-                            info.pawn_hist[ph_idx][gp][to as usize] = new_v.clamp(-32000, 32000) as i16;
+                            update_pawn_hist(&mut info.pawn_hist[ph_idx][gp][to as usize], bonus);
                         }
 
                         // Penalize all quiet moves tried before the cutoff move
@@ -7804,8 +7839,6 @@ let singular_beta = tt_score_local - depth;
                             } else {
                                 raw_malus
                             };
-                            let clamped_neg_malus = (-malus).clamp(-16384, 16384);
-                            let abs_neg_malus = clamped_neg_malus.abs();
                             for i in 0..(quiets_count - 1) {
                                 let q = quiets_tried[i];
                                 let qf = move_from(q);
@@ -7819,9 +7852,7 @@ let singular_beta = tt_score_local - depth;
                                     let gp_q = go_piece(q_piece);
                                     let q_main_score = info.history.main_score(qf, qt, enemy_attacks);
                                     update_cont_history_shared(info, ply_u, gp_q, qt as usize, q_main_score, -malus);
-                                    let v = info.pawn_hist[ph_idx][gp_q][qt as usize] as i32;
-                                    let new_v = v + clamped_neg_malus - v * abs_neg_malus / 16384;
-                                    info.pawn_hist[ph_idx][gp_q][qt as usize] = new_v.clamp(-32000, 32000) as i16;
+                                    update_pawn_hist(&mut info.pawn_hist[ph_idx][gp_q][qt as usize], -malus);
                                 }
                             }
                         }
@@ -7993,11 +8024,29 @@ let singular_beta = tt_score_local - depth;
                     && our_gp < crate::movepicker::CONT_PLANES
                     && opp_to < 64 && our_to < 64
                 {
-                    let bonus = history_bonus(depth) * tp(&FAIL_LOW_PREV_BONUS_PCT) / 100;
+                    let full_bonus = history_bonus(depth);
                     History::update_shared_cont(
                         &info.cont.t[our_gp][our_to][opp_gp][opp_to],
-                        bonus,
+                        full_bonus * tp(&FAIL_LOW_PREV_BONUS_PCT) / 100,
                     );
+                    let older = tp(&FAIL_LOW_OLDER_PCT);
+                    if older != 0 {
+                        // Plies 2, 4 and 6 before the opponent's move.
+                        for off in [3usize, 5, 7] {
+                            if ply_u < off { break; }
+                            let prior = &info.ply_state[ply_u - off];
+                            let (p, t) = (prior.moved_piece as usize, prior.moved_to as usize);
+                            if p < crate::movepicker::CONT_PLANES && t < 64 {
+                                History::update_shared_cont(&info.cont.t[p][t][opp_gp][opp_to], full_bonus * older / 100);
+                            }
+                        }
+                    }
+                    // A pawn move changed the pawn key, so this node's row is
+                    // not the one the move was scored from; skip it.
+                    let pawn_pct = tp(&FAIL_LOW_PAWN_PCT);
+                    if pawn_pct != 0 && opp_gp % 6 != PAWN as usize {
+                        update_pawn_hist(&mut info.pawn_hist[ph_idx][opp_gp][opp_to], full_bonus * pawn_pct / 100);
+                    }
                 }
             }
         }
@@ -8077,19 +8126,19 @@ let singular_beta = tt_score_local - depth;
 /// score, concept from Stormphrax), not by its own entry alone. Identical to
 /// per-entry gravity when the planes agree; when they disagree, a plane that is
 /// already high while the others are not keeps learning instead of saturating on
-/// its own. The bonus is uniform across the offsets, not tapered.
+/// its own. Each ply takes LEARN_CONT*_PCT percent of the step.
 fn update_cont_history_shared(info: &SearchInfo, ply_u: usize, piece: usize, to: usize, main_score: i32, bonus: i32) {
-    let mut refs: [Option<(&std::sync::atomic::AtomicI16, i32)>; 4] = [None; 4];
+    let mut refs: [Option<(&std::sync::atomic::AtomicI16, i32, i32)>; 4] = [None; 4];
     let mut n_cells = 0usize;
     let mut sum = 0i32;
-    for off in [1usize, 2, 4, 6] {
+    for (off, learn) in [(1usize, &LEARN_CONT1_PCT), (2, &LEARN_CONT2_PCT), (4, &LEARN_CONT4_PCT), (6, &LEARN_CONT6_PCT)] {
         if ply_u >= off {
             let prior = &info.ply_state[ply_u - off];
             let (prior_piece, prior_to) = (prior.moved_piece as usize, prior.moved_to as usize);
             if prior_piece < crate::movepicker::CONT_PLANES && prior_to < 64 {
                 let entry = &info.cont.t[prior_piece][prior_to][piece][to];
                 let cur_cont = entry.load(Ordering::Relaxed) as i32;
-                refs[n_cells] = Some((entry, cur_cont));
+                refs[n_cells] = Some((entry, cur_cont, tp(learn)));
                 sum += cur_cont;
                 n_cells += 1;
             }
@@ -8108,10 +8157,17 @@ fn update_cont_history_shared(info: &SearchInfo, ply_u: usize, piece: usize, to:
     let clamped = bonus.clamp(-16384, 16384);
     let delta = clamped - base * clamped.abs() / 16384;
     for cell in &refs[..n_cells] {
-        if let Some((entry, cur_cont)) = *cell {
-            entry.store((cur_cont + delta).clamp(-32000, 32000) as i16, Ordering::Relaxed);
+        if let Some((entry, cur_cont, learn)) = *cell {
+            entry.store((cur_cont + delta * learn / 100).clamp(-32000, 32000) as i16, Ordering::Relaxed);
         }
     }
+}
+
+/// Pawn-history update with gravity: LEARN_PAWN_PCT percent of `bonus`.
+fn update_pawn_hist(entry: &mut i16, bonus: i32) {
+    let step = (bonus * tp(&LEARN_PAWN_PCT) / 100).clamp(-16384, 16384);
+    let v = *entry as i32;
+    *entry = (v + step - v * step.abs() / 16384).clamp(-32000, 32000) as i16;
 }
 
 /// History bonus: linear depth-based bonus for history updates.
