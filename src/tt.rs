@@ -530,7 +530,9 @@ impl TT {
             let is_special = (unpack_flag(slot_data) == TT_FLAG_NONE) | (recovered_upper == key_upper);
             special = if is_special & (special == BUCKET_SIZE) { i } else { special };
             let age = gen.wrapping_sub(unpack_generation(slot_data)) as i32;
-            let slot_score = unpack_depth(slot_data) - age * 8;
+            let pv_bonus = (unpack_tt_pv(slot_data) as i32) * 2;
+            let exact_bonus = ((unpack_flag(slot_data) == TT_FLAG_EXACT) as i32) * 2;
+            let slot_score = unpack_depth(slot_data) + pv_bonus + exact_bonus - age * 8;
             let better = slot_score < replace_score;
             replace_score = if better { slot_score } else { replace_score };
             replace_idx = if better { i } else { replace_idx };

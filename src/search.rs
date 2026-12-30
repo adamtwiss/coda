@@ -8280,6 +8280,7 @@ fn quiescence_with_depth(
     // Check detection. The pin scan is deferred to the two move loops below
     // (evasions, captures): most quiescence nodes leave at stand-pat and never
     // read it.
+    let qs_tt_pv = qs_pv_node || (tt_hit && tt_entry.tt_pv);
     let qs_checkers = checkers_for_node(info, board, ply as usize);
     let qs_in_check = qs_checkers != 0;
 
@@ -8287,7 +8288,7 @@ fn quiescence_with_depth(
     // frames do not reserve the evasion MovePicker on the stack.
     if qs_in_check {
         return quiescence_evasions(
-            board, info, alpha, beta, ply, qs_depth, tt_move, qs_checkers, qs_pv_node, qs_pv_ply,
+            board, info, alpha, beta, ply, qs_depth, tt_move, qs_checkers, qs_pv_node, qs_pv_ply, qs_tt_pv,
         );
     }
 
@@ -8374,7 +8375,7 @@ fn quiescence_with_depth(
             && !info.stop.load(Ordering::Relaxed)
         {
             info.tt.store(board.hash, -1, score_to_tt(best_score, ply),
-                TT_FLAG_LOWER, NO_MOVE, raw_stand_pat, false);
+                TT_FLAG_LOWER, NO_MOVE, raw_stand_pat, qs_tt_pv);
         }
         // QS beta blending, applied regardless of node type — none of the 6
         // reference engines gates this on non-PV.
@@ -8403,7 +8404,7 @@ fn quiescence_with_depth(
 
     quiescence_captures(
         board, info, alpha, beta, ply, qs_depth, tt_move, qs_checkers,
-        raw_stand_pat, stand_pat, best_score, qs_pv_node, qs_pv_ply,
+        raw_stand_pat, stand_pat, best_score, qs_pv_node, qs_pv_ply, qs_tt_pv,
     )
 }
 
@@ -8420,6 +8421,7 @@ fn quiescence_evasions(
     qs_checkers: Bitboard,
     qs_pv_node: bool,
     qs_pv_ply: usize,
+    qs_tt_pv: bool,
 ) -> i32 {
     let qs_pinned = board.pinned();
     let qs_prev_move = if !board.undo_stack.is_empty() {
@@ -8519,7 +8521,7 @@ fn quiescence_evasions(
         TT_FLAG_UPPER
     };
     if FEAT_TT_STORE.load(Ordering::Relaxed) && !info.stop.load(Ordering::Relaxed) {
-        info.tt.store(board.hash, -1, store_score, flag, best_move, -INFINITY, false);
+        info.tt.store(board.hash, -1, store_score, flag, best_move, -INFINITY, qs_tt_pv);
     }
     best_score
 }
@@ -8540,6 +8542,7 @@ fn quiescence_captures(
     mut best_score: i32,
     qs_pv_node: bool,
     qs_pv_ply: usize,
+    qs_tt_pv: bool,
 ) -> i32 {
     let (qs_pinned, qs_pinners) = board.pinned_and_pinners();
     let mut see_pins = SeePins::with_side(board.side_to_move, qs_pinned, qs_pinners);
@@ -8639,7 +8642,7 @@ fn quiescence_captures(
         TT_FLAG_UPPER
     };
     if FEAT_TT_STORE.load(Ordering::Relaxed) && !info.stop.load(Ordering::Relaxed) {
-        info.tt.store(board.hash, -1, store_score, flag, best_move, raw_stand_pat, false);
+        info.tt.store(board.hash, -1, store_score, flag, best_move, raw_stand_pat, qs_tt_pv);
     }
 
     if best_score >= beta && !is_decisive(best_score) {
