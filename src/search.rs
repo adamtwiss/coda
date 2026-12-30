@@ -399,20 +399,15 @@ tunables!(
     // victim value = 0.99 pawns (non-zero on 25% of them), so 50.6 / 0.99
     // = 51 centi per pawn. The range tops out at the full rate.
     (LMR_CAP_VICTIM_CENTI, 50, 0, 92, 4.0, true),
-    // Two independent degrees of freedom on the LMR curve, both in centi-ply
-    // (they need the fractional accumulator to express):
-    //
-    //   BASE      shifts the curve's INTERCEPT — a constant offset on every
-    //             reduction.
-    //   DECAY_NUM changes the curve's SHAPE — multiplicative all-node
-    //             inflation `r += r*NUM/(256d+285)`, so proportionally MORE
-    //             reduction shallow and LESS deep. A flat +1-ply all-node
-    //             bump is the wrong shape for this.
-    (LMR_BASE_CENTI, 49, 0, 120, 6.0, true),
-    (LMR_ALLNODE_DECAY_NUM, 314, 0, 1600, 80.0, true),
+    // Constant offset on every quiet LMR reduction, in centi-ply.
+    (LMR_BASE_CENTI, 48, 0, 120, 6.0, true),
+    // All-node LMR bump, in centi-ply; the all-node partner of the cut-node
+    // bump below. Seeded at half a ply, midway between no bump and the flat +1
+    // ply Coda used originally; placed by SPSA.
+    (LMR_ALLNODE_BUMP_CENTI, 54, 0, 100, 8.0, true),
     // Cut-node LMR bump, in centi-ply. Cut nodes reduce by this amount
-    // (plus a further ply with no TT move); all-nodes keep +1.
-    (LMR_CUTNODE_BUMP_CENTI, 253, 100, 500, 40.0, true),
+    // (plus a further ply with no TT move).
+    (LMR_CUTNODE_BUMP_CENTI, 243, 100, 500, 40.0, true),
     // LMR correction terms — sub-ply, in centi-ply, needing the fractional
     // accumulator to express. Kept small because Coda's ln(d)·ln(m) base
     // already carries a move-count term. Ranges run to 0 so SPSA can kill
@@ -436,7 +431,7 @@ tunables!(
     // all-nodes). Seeded below source values for the double-counting reason
     // above. The >2 threshold is fixed, not a knob.
     (LMR_CUTOFF_CNT_CENTI, 56, 0, 250, 12.0, true),
-    (LMR_CUTOFF_ALLNODE_CENTI, 22, 0, 150, 8.0, true),
+    (LMR_CUTOFF_ALLNODE_CENTI, 15, 0, 150, 8.0, true),
     // Minimum depth at which singular extension is attempted. Too low and
     // singular_depth is itself too shallow to judge singularity reliably.
     (SE_DEPTH_10X, 44, 40, 200, 20.0, true),
@@ -591,6 +586,11 @@ tunables!(
     (HIST_MALUS_MULT, 498, 50, 900, 40.0, true),
     (HIST_MALUS_OFFSET, 31, 0, 400, 25.0, false),
     (HIST_MALUS_MAX, 1107, 500, 4000, 175.0, true),
+    // Percent of history_malus() charged to the opponent's quiet move's
+    // continuation entry when the TT score cuts the node. This update runs on
+    // every TT cutoff with no search of our own behind it, and the full malus
+    // lost Elo here (#2316). Seeded midway between none and full; placed by SPSA.
+    (TTCUT_MALUS_PCT, 49, 0, 100, 8.0, true),
     (CAP_HIST_MALUS_MULT, 295, 50, 900, 40.0, true),
     (CAP_HIST_MALUS_BASE, 26, 0, 400, 25.0, false),
     (CAP_HIST_MALUS_MAX, 2339, 500, 4000, 175.0, true),
@@ -6081,7 +6081,7 @@ fn negamax(
                                 && our_gp < crate::movepicker::CONT_PLANES
                                 && opp_to < 64 && our_to < 64
                             {
-                                let malus = -((155 * depth).min(385));
+                                let malus = -(history_malus(depth) * tp(&TTCUT_MALUS_PCT) / 100);
                                 History::update_shared_cont(
                                     &info.cont.t[our_gp][our_to][opp_gp][opp_to],
                                     malus,
@@ -7299,18 +7299,12 @@ let singular_beta = tt_score_local - depth;
                 // to reduce substantially harder at cut nodes, harder still when
                 // there is no TT move, and less at all-nodes. Coda's form: cut
                 // nodes get the tunable LMR_CUTNODE_BUMP (+1 if no TT move),
-                // all-nodes keep +1. The magnitudes are ours and SPSA owns them.
+                // all-nodes the smaller LMR_ALLNODE_BUMP.
                 if !is_pv {
                     reduction += if cut_node {
                         tp(&LMR_CUTNODE_BUMP_CENTI) + ((tt_move == NO_MOVE) as i32) * LMR_SCALE
                     } else {
-                        // Depth-decaying all-node inflation (SF shape): the
-                        // flat +1 ply reduced the deep tree as hard as the
-                        // shallow one; proportional-and-decaying reduces more
-                        // shallow, less deep. `reduction` here is the raw
-                        // table value (PV subtraction can't have fired at an
-                        // all-node), matching SF applying it to r.
-                        reduction * tp(&LMR_ALLNODE_DECAY_NUM) / (256 * depth + 285)
+                        tp(&LMR_ALLNODE_BUMP_CENTI)
                     };
                 }
 
