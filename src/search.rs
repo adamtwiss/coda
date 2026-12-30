@@ -7001,7 +7001,7 @@ let singular_beta = tt_score_local - depth;
                 let singular_depth = (depth - 1) / 2;
 
                 info.ply_state[ply_u].excluded_move = tt_move;
-                let singular_score = negamax(board, info, singular_beta - 1, singular_beta, singular_depth, ply, false);
+                let singular_score = negamax(board, info, singular_beta - 1, singular_beta, singular_depth, ply, cut_node);
                 info.ply_state[ply_u].excluded_move = NO_MOVE;
 
                 if info.stop.load(Ordering::Relaxed) {
@@ -7072,17 +7072,18 @@ let singular_beta = tt_score_local - depth;
                         singular_extension += de;
                         if de > 0 { info.stats.double_ext += 1; }
                     }
-                } else if tt_score_local >= beta {
+                } else if !is_pv && tt_score_local >= beta {
                     // TT move fails high and alternatives competitive — strong reduce
-                    // 3 plies at non-PV. A TT move failing high while the
-                    // alternatives stay competitive is the strongest evidence
-                    // we have that a node is NOT singular, so it takes the
-                    // largest negative step we apply anywhere.
-                    singular_extension = competitive_se_reduction(-3, singular_score, singular_beta);
+                    // 3 plies at non-PV, clamped so new_depth stays >= 1 (never drops
+                    // a depth-4 TT move straight into qsearch).
+                    singular_extension = competitive_se_reduction(-3, singular_score, singular_beta)
+                        .max(2 - depth);
                     info.stats.negative_ext += 1;
                 } else if cut_node {
-                    // Cut node with competitive alternatives — moderate reduce
-                    singular_extension = competitive_se_reduction(-2, singular_score, singular_beta);
+                    // Cut node with competitive alternatives — moderate reduce,
+                    // clamped so new_depth stays >= 1.
+                    singular_extension = competitive_se_reduction(-2, singular_score, singular_beta)
+                        .max(2 - depth);
                     info.stats.negative_ext += 1;
                 }
                 // Expected all-node (or PV) with competitive alternatives and
