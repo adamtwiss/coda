@@ -6972,7 +6972,9 @@ fn negamax(
 
             // Skip SE for mate scores (margin comparison meaningless)
             if !is_decisive(tt_score_local) {
-let singular_beta = tt_score_local - depth;
+                // Use 2 internal-eval units per ply (~0.78 displayed cp/ply)
+                // so the singular verification margin scales meaningfully with depth.
+                let singular_beta = tt_score_local - depth * 2;
                 let singular_depth = (depth - 1) / 2;
 
                 info.ply_state[ply_u].excluded_move = tt_move;
