@@ -322,10 +322,10 @@ impl Board {
         self.put_piece_no_hash(color, pt, sq);
         let k = piece_key(make_piece(color, pt), sq);
         self.hash ^= k;
-        if pt == PAWN { self.pawn_hash ^= k; }
-        else if pt != KING {
-            self.non_pawn_key[color as usize] ^= k;
-        }
+        let pawn_mask = ((pt == PAWN) as u64).wrapping_neg();
+        let non_pawn_mask = ((pt != PAWN && pt != KING) as u64).wrapping_neg();
+        self.pawn_hash ^= k & pawn_mask;
+        self.non_pawn_key[color as usize] ^= k & non_pawn_mask;
     }
 
     /// Remove a piece from the board with hash update.
@@ -334,40 +334,40 @@ impl Board {
         self.remove_piece_no_hash(color, pt, sq);
         let k = piece_key(make_piece(color, pt), sq);
         self.hash ^= k;
-        if pt == PAWN { self.pawn_hash ^= k; }
-        else if pt != KING {
-            self.non_pawn_key[color as usize] ^= k;
-        }
+        let pawn_mask = ((pt == PAWN) as u64).wrapping_neg();
+        let non_pawn_mask = ((pt != PAWN && pt != KING) as u64).wrapping_neg();
+        self.pawn_hash ^= k & pawn_mask;
+        self.non_pawn_key[color as usize] ^= k & non_pawn_mask;
     }
 
     /// Move a piece on the board with hash update.
-    /// Approximate Zobrist key AFTER `mv`, computed WITHOUT mutating the board.
-    /// **For TT prefetch only** — a wrong key merely wastes a fetch; the real
-    /// probe/store after `make_move` always uses the true `self.hash`, so this
-    /// is never a correctness path. Exact for the common cases (quiet move,
-    /// capture, en passant, promotion + side flip); castling (moves a rook too)
-    /// and ep-square / castling-rights key deltas are skipped as rare — those
-    /// only cost an occasional wasted prefetch. Models a `key_after`
-    /// (pre-make prefetch).
+    /// Approximate Zobrist key AFTER `mv`, computed WITHOUT mutating the board
+    /// (for TT prefetch only).
     #[inline]
     pub fn key_after(&self, mv: Move) -> u64 {
+        let moved_pt = self.piece_type_at(move_from(mv));
+        let captured_pt = self.piece_type_at(move_to(mv));
+        self.key_after_known(mv, moved_pt, captured_pt)
+    }
+
+    /// Approximate Zobrist key AFTER `mv` using caller-known `moved_pt` and
+    /// `captured_pt` (avoids redundant mailbox + `color_at` bitboard reads).
+    #[inline]
+    pub fn key_after_known(&self, mv: Move, moved_pt: u8, captured_pt: u8) -> u64 {
         let from = move_from(mv);
         let to = move_to(mv);
         let flags = move_flags(mv);
-        let moved = self.piece_at(from);
-        if moved == NO_PIECE || flags == FLAG_CASTLE {
+        if moved_pt == NO_PIECE_TYPE || flags == FLAG_CASTLE {
             return self.hash;
         }
         let us = self.side_to_move;
+        let moved = make_piece(us, moved_pt);
         let mut k = self.hash ^ side_key() ^ piece_key(moved, from);
         if flags == FLAG_EN_PASSANT {
             let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
             k ^= piece_key(make_piece(1 - us, PAWN), cap_sq);
-        } else {
-            let captured = self.piece_at(to);
-            if captured != NO_PIECE {
-                k ^= piece_key(captured, to);
-            }
+        } else if captured_pt != NO_PIECE_TYPE {
+            k ^= piece_key(make_piece(1 - us, captured_pt), to);
         }
         let dest = if is_promotion(mv) {
             make_piece(us, promotion_piece_type(mv))
@@ -387,10 +387,10 @@ impl Board {
         let p = make_piece(color, pt);
         let k = piece_key(p, from) ^ piece_key(p, to);
         self.hash ^= k;
-        if pt == PAWN { self.pawn_hash ^= k; }
-        else if pt != KING {
-            self.non_pawn_key[color as usize] ^= k;
-        }
+        let pawn_mask = ((pt == PAWN) as u64).wrapping_neg();
+        let non_pawn_mask = ((pt != PAWN && pt != KING) as u64).wrapping_neg();
+        self.pawn_hash ^= k & pawn_mask;
+        self.non_pawn_key[color as usize] ^= k & non_pawn_mask;
     }
 
     /// FIDE Art 5.2: insufficient material to deliver checkmate, by either side.
@@ -891,8 +891,8 @@ impl Board {
             || line(from as u32, their_king as u32) != 0;
 
         needs_slider_check
-            && (bishop_attacks(their_king as u32, occ) & our_diag != 0
-                || rook_attacks(their_king as u32, occ) & our_orth != 0)
+            && ((our_diag != 0 && bishop_attacks(their_king as u32, occ) & our_diag != 0)
+                || (our_orth != 0 && rook_attacks(their_king as u32, occ) & our_orth != 0))
     }
 
     /// Get bitboard of all pieces attacking a square.
@@ -913,9 +913,23 @@ impl Board {
     }
 
     /// Get checkers bitboard (pieces of opponent attacking our king).
+    /// Specialized opponent-only scan: skips dead king attacks and own-side pawns.
+    #[inline]
     pub fn checkers(&self) -> Bitboard {
-        let ksq = self.king_sq(self.side_to_move);
-        self.attackers_to(ksq as u32, self.occupied()) & self.colors[flip_color(self.side_to_move) as usize]
+        let us = self.side_to_move;
+        let them = flip_color(us);
+        let ksq = self.king_sq(us) as u32;
+        let theirs = self.colors[them as usize];
+        let occ = self.colors[0] | self.colors[1];
+        let knights = self.pieces[KNIGHT as usize];
+        let bishops = self.pieces[BISHOP as usize];
+        let rooks = self.pieces[ROOK as usize];
+        let queens = self.pieces[QUEEN as usize];
+        (knight_attacks(ksq) & knights
+            | pawn_attacks(us, ksq) & self.pieces[PAWN as usize]
+            | bishop_attacks(ksq, occ) & (bishops | queens)
+            | rook_attacks(ksq, occ) & (rooks | queens))
+            & theirs
     }
 
     /// Is the side to move in check?
@@ -1241,32 +1255,29 @@ impl Board {
             return false;
         }
 
-        // Validate EP: ensure there's an enemy pawn to capture AND destination is empty
-        if flags == FLAG_EN_PASSANT {
-            let cap_sq = if us == WHITE { to.wrapping_sub(8) } else { to.wrapping_add(8) };
-            if cap_sq > 63
-                || (1u64 << cap_sq) & self.pieces[PAWN as usize] & self.colors[them as usize] == 0
-                || self.occupied() & (1u64 << to) != 0  // destination must be empty for EP
-            {
-                return false;
-            }
-        }
-
-        // Validate castling: the king is moving, our rook is on its castling
-        // square, and the squares king and rook land on are free (apart from
-        // the castling pair themselves, which can swap squares in 960).
-        if flags == FLAG_CASTLE {
-            let back_rank: u8 = if us == WHITE { 0 } else { 56 };
-            if pt != KING || (to != back_rank + 6 && to != back_rank + 2) {
-                return false;
-            }
-            let (rook_from, rook_to) = self.castle_rook_squares(us, to);
-            if (1u64 << rook_from) & self.pieces[ROOK as usize] & self.colors[us as usize] == 0 {
-                return false;
-            }
-            let others = self.occupied() & !(1u64 << from) & !(1u64 << rook_from);
-            if others & ((1u64 << to) | (1u64 << rook_to)) != 0 {
-                return false;
+        // Special-move validation (skipped on >97% normal FLAG_NONE moves).
+        if flags != FLAG_NONE {
+            if flags == FLAG_EN_PASSANT {
+                let cap_sq = if us == WHITE { to.wrapping_sub(8) } else { to.wrapping_add(8) };
+                if cap_sq > 63
+                    || (1u64 << cap_sq) & self.pieces[PAWN as usize] & self.colors[them as usize] == 0
+                    || self.occupied() & (1u64 << to) != 0
+                {
+                    return false;
+                }
+            } else if flags == FLAG_CASTLE {
+                let back_rank: u8 = if us == WHITE { 0 } else { 56 };
+                if pt != KING || (to != back_rank + 6 && to != back_rank + 2) {
+                    return false;
+                }
+                let (rook_from, rook_to) = self.castle_rook_squares(us, to);
+                if (1u64 << rook_from) & self.pieces[ROOK as usize] & self.colors[us as usize] == 0 {
+                    return false;
+                }
+                let others = self.occupied() & !(1u64 << from) & !(1u64 << rook_from);
+                if others & ((1u64 << to) | (1u64 << rook_to)) != 0 {
+                    return false;
+                }
             }
         }
 
@@ -1291,27 +1302,33 @@ impl Board {
             self.hash ^= ep_key(file_of(self.ep_square));
         }
 
-        // Remove old castling hash
-        self.hash ^= self.castle_hash(self.castling);
-
         // Clear threat deltas for this move
         let gen_threats = self.generate_threat_deltas;
         if gen_threats { self.threat_deltas.clear(); }
 
         // Pawn-pair deltas are derived from the pawn set BEFORE any mutation,
         // so this must run ahead of the capture/move/promotion handling below.
-        // (Threat deltas are interleaved with the mutations instead, because
-        // each one needs the intermediate occupancy.)
         if self.generate_pawn_pair_deltas {
             crate::pawn_pair::push_pawn_pair_deltas(
                 &mut self.pawn_pair_deltas, self.pieces[PAWN as usize], &self.colors,
                 us, mv, captured, pt);
         }
 
-        if flags == FLAG_CASTLE {
+        if flags == FLAG_NONE {
+            if captured != NO_PIECE_TYPE {
+                self.remove_piece(them, captured, to);
+                if gen_threats { crate::threats::push_threats_on_change(
+                    &mut self.threat_deltas, &self.pieces, &self.colors, &self.mailbox,
+                    self.colors[0] | self.colors[1], them, captured, to as u32, false); }
+            }
+            self.move_piece(us, pt, from, to);
+            if gen_threats { crate::threats::push_threats_on_move(
+                &mut self.threat_deltas, &self.pieces, &self.colors, &self.mailbox,
+                self.colors[0] | self.colors[1], us, pt, from as u32, to as u32); }
+        } else if flags == FLAG_CASTLE {
             self.make_castle(us, from, to, gen_threats);
         } else {
-            // Handle captures
+            // Handle captures (EP or promotion-capture)
             if flags == FLAG_EN_PASSANT {
                 let cap_sq = if us == WHITE { to.wrapping_sub(8) } else { to.wrapping_add(8) };
                 debug_assert!(cap_sq < 64, "EP cap_sq out of bounds: {}", cap_sq);
@@ -1348,15 +1365,17 @@ impl Board {
             }
         }
 
-        // Update castling rights (for any move from/to relevant squares)
-        self.castling &= self.castle_mask[from as usize] & self.castle_mask[to as usize];
+        // Update castling rights & hash only when rights exist and actually change.
+        let old_castling = self.castling;
+        if old_castling != 0 {
+            let new_castling = old_castling & self.castle_mask[from as usize] & self.castle_mask[to as usize];
+            if new_castling != old_castling {
+                self.hash ^= self.castle_hash(old_castling) ^ self.castle_hash(new_castling);
+                self.castling = new_castling;
+            }
+        }
 
         // Update en passant — detect double push by distance.
-        // Only XOR ep_key into the hash if the OTHER side (them = the next
-        // mover) actually has a pawn that could EP-capture. Otherwise the
-        // ep_square is physically recorded but invisible to the hash, so
-        // positions reachable with-or-without this double-push still
-        // collide correctly for rep detection.
         self.ep_square = NO_SQUARE;
         if pt == PAWN && ((to as i32) - (from as i32)).unsigned_abs() == 16 {
             let new_ep = if us == WHITE { from.wrapping_add(8) } else { from.wrapping_sub(8) };
@@ -1365,9 +1384,6 @@ impl Board {
                 self.hash ^= ep_key(file_of(new_ep));
             }
         }
-
-        // Update castling hash
-        self.hash ^= self.castle_hash(self.castling);
 
         // Update halfmove clock
         if pt == PAWN || captured != NO_PIECE_TYPE {
@@ -1470,7 +1486,17 @@ impl Board {
             return;
         }
 
-        if flags == FLAG_CASTLE {
+        if flags == FLAG_NONE {
+            let pt = self.piece_type_at(to);
+            let from_to = (1u64 << from) | (1u64 << to);
+            self.pieces[pt as usize] ^= from_to;
+            self.colors[us as usize] ^= from_to;
+            self.mailbox[to as usize] = NO_PIECE_TYPE;
+            self.mailbox[from as usize] = pt;
+            if undo.captured != NO_PIECE_TYPE {
+                self.put_piece_no_hash(them, undo.captured, to);
+            }
+        } else if flags == FLAG_CASTLE {
             // Lift both pieces before putting either back: in Chess960 the
             // king's and rook's squares can coincide or not change.
             let (rook_from, rook_to) = self.castle_rook_squares(us, to);

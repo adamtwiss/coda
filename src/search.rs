@@ -5691,7 +5691,7 @@ fn negamax(
     // early-return leaves stale pv_len from a prior sibling at this ply, and
     // the parent copies illegal moves out of pv_table[ply_u+1]. Symptom was
     // "Illegal PV move" warnings from cutechess at root.
-    if ply_u <= MAX_PLY {
+    if beta - alpha > 1 && ply_u <= MAX_PLY {
         info.pv_len[ply_u] = 0;
     }
 
@@ -6403,7 +6403,6 @@ fn negamax(
     // Full enemy attack map, deferred past TB, cuckoo, TT, Razoring, and RFP
     // cutoffs. Reuses `enemy_pawn_attacks` computed above.
     let enemy_attacks: u64 = board.attacks_by_color_with_pawns(them_color, enemy_pawn_attacks);
-    let threat_count = popcount(enemy_pawn_attacks & stm_non_pawn) as i32;
     let any_threat_count = popcount(enemy_attacks & stm_non_pawn) as i32;
     let our_king_sq = board.king_sq(us);
     let king_zone = crate::attacks::king_attacks(our_king_sq as u32) | (1u64 << our_king_sq);
@@ -6757,34 +6756,32 @@ fn negamax(
     // cutoff move is genuinely good.
     let mut num_fail_highs: i32 = 0;
     // Track quiet moves searched before beta cutoff for history penalty
-    let mut quiets_tried = [NO_MOVE; 64];
+    // SAFETY: MaybeUninit skips 128B stack zero-init; only [0..quiets_count) is read.
+    let mut quiets_tried: [std::mem::MaybeUninit<Move>; 64] =
+        unsafe { std::mem::MaybeUninit::uninit().assume_init() };
     let mut quiets_count = 0usize;
 
     // Track captures searched before beta cutoff for capture history penalty
-    let mut captures_tried: [(u8, u8, u8); 32] = [(0, 0, 0); 32]; // (piece, to, victim)
+    // SAFETY: MaybeUninit skips 96B stack zero-init; only [0..n_captures_tried) is read.
+    let mut captures_tried: [std::mem::MaybeUninit<(u8, u8, u8)>; 32] =
+        unsafe { std::mem::MaybeUninit::uninit().assume_init() }; // (piece, to, victim)
     let mut n_captures_tried = 0usize;
 
     // Skip-quiets flag: once LMP fires, skip remaining quiets without
-    // re-running the gates. Note this is NOT bench-neutral despite reading
-    // like a pure short-circuit — it moves the bench ~22%, and the mechanism
-    // for that has never been localised.
+    // re-running the gates.
     let mut skip_quiets = false;
 
-    // Phase-blended shallow quiet-pruning knobs (LMP base, SEE quiet
-    // multiplier), resolved once per node: 4 popcounts on the node's board.
-    // Endgames want harder shallow quiet pruning than middlegames; see
-    // PHASE_MAT_LO/HI in `tunables!`.
-    let phase_mat = phase_material(board);
-    let lmp_base = round10(phase_blend(phase_mat,
-        LMP_BASE_10X.load(Ordering::Relaxed), LMP_BASE_END_10X.load(Ordering::Relaxed)));
-    let see_quiet_mult = phase_blend(phase_mat, tp(&SEE_QUIET_MULT), tp(&SEE_QUIET_MULT_END));
-    let lmp_base_limit = if depth >= 1 {
-        (lmp_base + depth * depth) >> (!improving as i32)
-    } else {
-        0
-    };
-    let lmp_margin = tp(&LMP_MARGIN_THRESH)
-        + (tp(&LMP_ROOT_KNEE) - info.root_depth).max(0) * tp(&LMP_ROOT_COEF);
+    // Lazily resolved on first eligible quiet move (skips phase_blend divisions
+    // and atomic loads on move-1 / capture / in-check / root cutoffs).
+    let mut quiet_prune_init = false;
+    let mut lmp_base_limit = 0i32;
+    let mut lmp_margin = 0i32;
+    let mut see_quiet_mult = 0i32;
+
+    // Lazily resolved on first quiet move entering LMR (hoists 3 divisions,
+    // popcount(threat_count), branchless opp_few_pieces, and node-constant flags).
+    let mut quiet_lmr_init = false;
+    let mut quiet_lmr_const = 0i32;
 
     // PV TT-move depth floor. At a PV node the TT move is searched first and
     // full-window, so its search IS the PV line. When that move comes from an
@@ -6864,6 +6861,20 @@ fn negamax(
         if ply > 0 && !in_check && !is_loss(best_score) {
             if !is_cap && !is_promo {
                 if beta < MATE_IN_MAX_PLY {
+                    if !quiet_prune_init {
+                        quiet_prune_init = true;
+                        let phase_mat = phase_material(board);
+                        let lmp_base = round10(phase_blend(phase_mat,
+                            LMP_BASE_10X.load(Ordering::Relaxed), LMP_BASE_END_10X.load(Ordering::Relaxed)));
+                        see_quiet_mult = phase_blend(phase_mat, tp(&SEE_QUIET_MULT), tp(&SEE_QUIET_MULT_END));
+                        lmp_base_limit = if depth >= 1 {
+                            (lmp_base + depth * depth) >> (!improving as i32)
+                        } else {
+                            0
+                        };
+                        lmp_margin = tp(&LMP_MARGIN_THRESH)
+                            + (tp(&LMP_ROOT_KNEE) - info.root_depth).max(0) * tp(&LMP_ROOT_COEF);
+                    }
                     // Late Move Pruning (SF Step-14 order)
                     if depth >= 1 && depth <= tp10(&LMP_DEPTH_10X)
                         && FEAT_LMP.load(Ordering::Relaxed)
@@ -7129,7 +7140,7 @@ let singular_beta = tt_score_local - depth;
         // approximate hash (exact for the common cases; see board.rs) —
         // prefetch-only; the real probe below uses the true post-make hash.
         trace_gate!(info, board.hash, ply, mv, "searched", depth, move_count);
-        info.tt.prefetch(board.key_after(mv));
+        info.tt.prefetch(board.key_after_known(mv, moved_pt, captured_pt));
 
         // Build NNUE dirty piece info BEFORE make_move
         let dirty = if let Some(net) = info.nnue_net.as_deref() {
@@ -7209,7 +7220,7 @@ let singular_beta = tt_score_local - depth;
 
         // Track quiet moves for history penalty on beta cutoff
         if !is_cap && !is_promo && quiets_count < 64 {
-            quiets_tried[quiets_count] = mv;
+            quiets_tried[quiets_count].write(mv);
             quiets_count += 1;
         }
 
@@ -7227,7 +7238,7 @@ let singular_beta = tt_score_local - depth;
                 } else {
                     0
                 };
-                captures_tried[n_captures_tried] = (go_piece(moved_piece) as u8, to, ct as u8);
+                captures_tried[n_captures_tried].write((go_piece(moved_piece) as u8, to, ct as u8));
                 n_captures_tried += 1;
             }
 
@@ -7261,82 +7272,62 @@ let singular_beta = tt_score_local - depth;
                 // there is no TT move, and less at all-nodes. Coda's form: cut
                 // nodes get the tunable LMR_CUTNODE_BUMP (+1 if no TT move),
                 // all-nodes the smaller LMR_ALLNODE_BUMP.
-                if !is_pv {
-                    reduction += if cut_node {
-                        tp(&LMR_CUTNODE_BUMP_CENTI) + ((tt_move == NO_MOVE) as i32) * LMR_SCALE
-                    } else {
-                        tp(&LMR_ALLNODE_BUMP_CENTI)
-                    };
+                // Lazily resolve all node-constant quiet-LMR terms once per node
+                // (flag offsets, branchless opp_few_pieces, complexity/threat/king divisions).
+                // Note: quiet moves cannot change opponent's non-pawn bitboard.
+                if !quiet_lmr_init {
+                    quiet_lmr_init = true;
+                    let mut c = 0i32;
+                    if !is_pv {
+                        c += if cut_node {
+                            tp(&LMR_CUTNODE_BUMP_CENTI) + ((tt_move == NO_MOVE) as i32) * LMR_SCALE
+                        } else {
+                            tp(&LMR_ALLNODE_BUMP_CENTI)
+                        };
+                    }
+                    if improving { c -= LMR_SCALE; }
+                    if in_check { c -= LMR_SCALE; }
+                    if tt_move_noisy { c += LMR_SCALE; }
+                    let opp_non_pawn = board.colors[board.side_to_move as usize]
+                        & !(board.pieces[PAWN as usize] | board.pieces[KING as usize]);
+                    let b1 = opp_non_pawn & opp_non_pawn.wrapping_sub(1);
+                    if (b1 & b1.wrapping_sub(1)) == 0 {
+                        c += LMR_SCALE;
+                    }
+                    if tt_pv { c -= LMR_SCALE; }
+                    if scaled_eval > -INFINITY {
+                        let complexity = (static_eval - scaled_eval).abs();
+                        c -= complexity * LMR_SCALE / tp(&LMR_COMPLEXITY_DIV);
+                    }
+                    let threat_count = popcount(enemy_pawn_attacks & stm_non_pawn) as i32;
+                    c -= threat_count * 10 * LMR_SCALE / LMR_THREAT_DIV_10X.load(Ordering::Relaxed).max(1);
+                    c -= king_zone_pressure * 10 * LMR_SCALE / LMR_KING_PRESSURE_DIV_10X.load(Ordering::Relaxed).max(1);
+                    quiet_lmr_const = c;
                 }
+                reduction += quiet_lmr_const;
 
-                // Reduce later moves more once this node has already raised
-                // alpha (alpha_raises reduction). Fixed-point ×10. At cut nodes this is
-                // 0 (they break on the first fail-high before alpha rises), so it
-                // only sharpens late-move reduction at PV nodes where several
-                // improving moves have already been found.
-                // CONTINUOUS (commit 2): x10 = /10 * LMR_SCALE without the floor.
+                // Reduce later moves more once this node has already raised alpha.
                 reduction += alpha_raise_count * LMR_ALPHA_RAISE_10X.load(Ordering::Relaxed) * 10;
 
-                // Reduce less when the position is improving
-                if improving {
-                    reduction -= LMR_SCALE;
-                }
-
-                // Evasions are eligible for LMR, but retain the same one-ply
-                // protection that Coda already gives moves which give check.
-                // In-check nodes have no usable static evaluation and usually
-                // have a narrow move set, so applying the full ordinary quiet
-                // reduction is unnecessarily aggressive.
-                if in_check {
-                    reduction -= LMR_SCALE;
-                }
-
-                // Reduce more when TT move is a capture
-                if tt_move_noisy {
-                    reduction += LMR_SCALE;
-                }
-
-                // Reduce more when opponent has few non-pawn pieces (simpler position)
-                // Note: board is post-make_move, so side_to_move IS the opponent
-                let opp_non_pawn = board.colors[board.side_to_move as usize]
-                    & !(board.pieces[PAWN as usize] | board.pieces[KING as usize]);
-                if popcount(opp_non_pawn) < 3 {
-                    reduction += LMR_SCALE;
-                }
-
                 // Reduce less when moving a piece away from a pawn-attacked square.
-                // Pawn attacks only, as originally measured: the term was written
-                // against enemy pawn attacks and silently widened to every enemy
-                // attack when `enemy_attacks` was broadened for history indexing.
                 if enemy_pawn_attacks & (1u64 << from) != 0 {
                     reduction -= LMR_SCALE;
                 }
 
-                // Reduce less when move gives check (Obsidian/Alexandria/Berserk pattern)
+                // Reduce less when move gives check.
                 if gives_check {
                     reduction -= LMR_SCALE;
                 }
 
-                // Reduce less when position was previously a PV node (Alexandria/Obsidian/Seer pattern).
-                // Sticky: once a position is searched as PV, tt_pv stays set even at non-PV nodes.
-                if tt_pv {
-                    reduction -= LMR_SCALE;
-                }
-
                 // LMR correction: TT bound already below alpha.
-                // Exclude eval-only stubs (depth == -2, sentinel score -INFINITY),
-                // whose sentinel score would otherwise always satisfy <= alpha.
                 if tt_has_search_bound(&tt_entry) {
                     let tt_score_node = score_from_tt(tt_entry.score, ply, board.halfmove);
-                    // TT already says this node can't beat alpha.
                     if tt_score_node <= alpha {
                         reduction += clock_blend(info.root_depth, tp(&LMR_TTALPHA_CENTI), tp(&LMR_TTALPHA_SHALLOW_CENTI));
                     }
                 }
 
-                // cutoff_count: the child ply keeps failing high under
-                // this node — refutations come easy down there, so late moves
-                // need less depth to refute. SF consensus term.
+                // cutoff_count: the child ply keeps failing high under this node.
                 if info.ply_state[ply_u + 1].cutoff_count > 2 {
                     reduction += tp(&LMR_CUTOFF_CNT_CENTI);
                     if !is_pv && !cut_node {
@@ -7344,12 +7335,7 @@ let singular_beta = tt_score_local - depth;
                     }
                 }
 
-                // Continuous history adjustment: good history reduces less, bad more
-                // Uses main history + ply-1 + ply-2 continuation history (consensus).
-                // Ply-2 weighted at half to avoid over-scaling the total.
-                // Main history carries twice the weight of a single
-                // continuation ply, since it aggregates over every context
-                // rather than one specific predecessor.
+                // Continuous history adjustment: main*2 + cont1 + cont2/2 + pawn_hist.
                 let mut hist_score = info.history.main_score(from, to, enemy_attacks) * 2;
                 if moved_piece != NO_PIECE {
                     let gp = go_piece(moved_piece);
@@ -7361,32 +7347,10 @@ let singular_beta = tt_score_local - depth;
                     }
                     hist_score += info.pawn_hist[ph_idx][gp][to as usize] as i32;
                 }
-                // CONTINUOUS: sub-ply history adjustment (a +8000 history at
-                // DIV=12000 now subtracts 0.67 ply instead of 0).
                 let hist_adj = hist_score * LMR_SCALE / tp(&LMR_HIST_DIV);
                 reduction -= hist_adj;
 
-                // Complexity-aware LMR: reduce less when correction history
-                // magnitude is high (uncertain eval → search deeper).
-                // Reduce by the corrhist magnitude over a tunable divisor
-                // (LMR_COMPLEXITY_DIV), so the size of the step is ours.
-                //
-                // Compare against `scaled_eval` (pre-correction, post-hm-scale)
-                // so "complexity" measures only the corrhist delta magnitude,
-                // not the halfmove scaling factor. Using raw_eval here would
-                // conflate corrhist drift with halfmove decay, artificially
-                // inflating complexity in long-halfmove positions.
-                if scaled_eval > -INFINITY {
-                    let complexity = (static_eval - scaled_eval).abs();
-                    reduction -= complexity * LMR_SCALE / tp(&LMR_COMPLEXITY_DIV); // CONTINUOUS
-                }
-
-                // Child-eval LMR (see LMR_CHILD_EVAL_DIV). The board is
-                // post-make_move, so this is the eval the child would compute
-                // itself: TT static eval if present, else NNUE, handed down
-                // via eval_hint so the child does not evaluate twice. Skipped
-                // when the child is in check (no static eval there) and when
-                // alpha is a decisive score (the gap would be meaningless).
+                // Child-eval LMR.
                 if !gives_check && !crate::tt::is_decisive(alpha) && ply_u + 1 <= MAX_PLY {
                     let child_tt = info.tt.probe(board.hash);
                     let child_raw = if FEAT_TT_STATIC_EVAL.load(Ordering::Relaxed)
@@ -7405,23 +7369,10 @@ let singular_beta = tt_score_local - depth;
                     } else {
                         child_scaled
                     };
-                    // Shortfall of the move's resulting position below alpha,
-                    // from this node's side: positive = looks bad, reduce more.
                     let shortfall = alpha + child_eval;
                     let cap = tp(&LMR_CHILD_EVAL_CAP_CENTI);
-                    reduction += (shortfall * LMR_SCALE / tp(&LMR_CHILD_EVAL_DIV)).clamp(-cap, cap); // CONTINUOUS
+                    reduction += (shortfall * LMR_SCALE / tp(&LMR_CHILD_EVAL_DIV)).clamp(-cap, cap);
                 }
-
-                // Threat-density LMR: reduce less when multiple pieces are
-                // under pawn attack. Tactical positions need deeper search.
-                // Fixed-point divisor: stored × 10. Avoids tp10 swallowing
-                // sub-integer SPSA precision on this multiplicative use.
-                reduction -= threat_count * 10 * LMR_SCALE / LMR_THREAT_DIV_10X.load(Ordering::Relaxed).max(1); // CONTINUOUS
-
-                // King-pressure LMR modifier: reduce less when enemy has
-                // many attackers on our king zone. Parent-node signal reused
-                // from NMP/ProbCut gates — tactical king positions need depth.
-                reduction -= king_zone_pressure * 10 * LMR_SCALE / LMR_KING_PRESSURE_DIV_10X.load(Ordering::Relaxed).max(1); // CONTINUOUS
 
                 // Clamp: allow up to ONE PLY of extension (the battery's
                 // reduce-less terms used to saturate at zero; a move with
@@ -7564,6 +7515,7 @@ let singular_beta = tt_score_local - depth;
         // != 0: a negative reduction is a one-ply extension of the zero-window
         // probe; the re-search guard `new_depth > lmr_depth` is then false, so
         // the deeper probe stands and PVS proceeds at new_depth as usual.
+        let mut searched_pv = false;
         if reduction != 0 {
             info.stats.lmr_searches += 1;
 
@@ -7636,6 +7588,7 @@ let singular_beta = tt_score_local - depth;
 
             if lmr_score > alpha && lmr_score < beta && !info.stop.load(Ordering::Relaxed) {
                 // PVS failed high: full window re-search
+                searched_pv = is_pv;
                 score = -negamax(board, info, -beta, -alpha, new_depth, ply + 1, false);
             } else {
                 score = lmr_score;
@@ -7646,20 +7599,13 @@ let singular_beta = tt_score_local - depth;
             if pvs_score > alpha && pvs_score < beta && !info.stop.load(Ordering::Relaxed) {
                 num_fail_highs += 1; // Starzix T1 #1: PVS fail-high cascade.
                 // Failed high: full window re-search
+                searched_pv = is_pv;
                 pvs_score = -negamax(board, info, -beta, -alpha, new_depth, ply + 1, false);
             }
             score = pvs_score;
         } else {
-            // First move: always full window. Child cut_node: at a PV node the
-            // first child is itself a PV node (never a cut node) -> false; at a
-            // non-PV node the first child's expected type is the negation of
-            // this node's (all-node -> child is cut; cut-node -> first child is
-            // all after the cutoff move) -> !cut_node, the usual node-type
-            // alternation.
-            // Hardcoding `false` here mislabels every non-PV first move as an
-            // all-node and disables the NMP/IIR/TT-cutoff node-type guards
-            // along that whole spine.
             let child_cut = if is_pv { false } else { !cut_node };
+            searched_pv = is_pv;
             score = -negamax(board, info, -beta, -alpha, new_depth, ply + 1, child_cut);
         }
 
@@ -7688,7 +7634,7 @@ let singular_beta = tt_score_local - depth;
                 // Update triangular PV table (PV nodes only; matches qs_update_pv)
                 if is_pv && ply_u <= MAX_PLY {
                     info.pv_table[ply_u][0] = mv;
-                    let child_len = if ply_u < MAX_PLY { info.pv_len[ply_u + 1] } else { 0 };
+                    let child_len = if searched_pv && ply_u < MAX_PLY { info.pv_len[ply_u + 1] } else { 0 };
                     let copy_len = child_len.min(MAX_PLY - ply_u);
                     for i in 0..copy_len {
                         info.pv_table[ply_u][1 + i] = info.pv_table[ply_u + 1][i];
@@ -7782,7 +7728,7 @@ let singular_beta = tt_score_local - depth;
                             let clamped_neg_malus = (-malus).clamp(-16384, 16384);
                             let abs_neg_malus = clamped_neg_malus.abs();
                             for i in 0..(quiets_count - 1) {
-                                let q = quiets_tried[i];
+                                let q = unsafe { quiets_tried[i].assume_init() };
                                 let qf = move_from(q);
                                 let qt = move_to(q);
                                 History::update_history(
@@ -7837,7 +7783,7 @@ let singular_beta = tt_score_local - depth;
                             raw_cap_malus
                         };
                         for i in 0..cap_count {
-                            let (cp, ct, cv) = captures_tried[i];
+                            let (cp, ct, cv) = unsafe { captures_tried[i].assume_init() };
                             History::update_cont_history(
                                 &mut info.history.capture[cp as usize][ct as usize][cv as usize],
                                 -cap_malus,
@@ -8177,7 +8123,7 @@ fn quiescence_with_depth(
     // counts are unchanged.
     let qs_pv_node = beta - alpha > 1;
     let qs_pv_ply = ply as usize;
-    if qs_pv_ply <= MAX_PLY {
+    if qs_pv_node && qs_pv_ply <= MAX_PLY {
         info.pv_len[qs_pv_ply] = 0;
     }
 
@@ -8473,7 +8419,7 @@ fn quiescence_evasions(
             }
         }
 
-        info.tt.prefetch(board.key_after(mv));
+        info.tt.prefetch(board.key_after_known(mv, qs_moved_pt, qs_captured_pt));
         if let Some(acc) = &mut info.nnue_acc { acc.push(qs_dirty); }
         if info.threat_stack.active { info.threat_stack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
         if !board.make_move(mv) {
@@ -8547,6 +8493,10 @@ fn quiescence_captures(
     let mut best_move = NO_MOVE;
     let mut qs_move_count = 0i32;
     let qs_max_caps = tp(&QS_MAX_CAPTURES);
+    let qs_us = board.side_to_move;
+    let qs_see_scale = tp(&SEE_MATERIAL_SCALE);
+    let qs_delta_base = stand_pat + tp(&QS_DELTA_MARGIN);
+    let qs_see_thresh = tp(&QS_SEE_THRESHOLD);
 
     loop {
         let mv = picker.next(board);
@@ -8556,49 +8506,46 @@ fn quiescence_captures(
             continue;
         }
 
+        let is_promo = is_promotion(mv);
         if qs_move_count >= qs_max_caps
             && !is_loss(best_score)
-            && !is_promotion(mv)
+            && !is_promo
         {
             continue;
         }
 
-        if !is_promotion(mv) {
-            let cap_to = move_to(mv);
-            let cap_pt = if move_flags(mv) == FLAG_EN_PASSANT {
-                PAWN
-            } else {
-                board.piece_type_at(cap_to)
-            };
-            if cap_pt != NO_PIECE_TYPE && (cap_pt as usize) < 6 {
-                let delta_val = stand_pat + see_value(cap_pt) * tp(&SEE_MATERIAL_SCALE) / 100 + tp(&QS_DELTA_MARGIN);
-                if delta_val <= alpha {
-                    best_score = best_score.max(delta_val);
-                    continue;
-                }
+        let cap_to = move_to(mv);
+        let cap_flags = move_flags(mv);
+        let cap_pt = if cap_flags == FLAG_EN_PASSANT {
+            PAWN
+        } else {
+            board.piece_type_at(cap_to)
+        };
+        if !is_promo && cap_pt != NO_PIECE_TYPE && (cap_pt as usize) < 6 {
+            let delta_val = qs_delta_base + see_value(cap_pt) * qs_see_scale / 100;
+            if delta_val <= alpha {
+                best_score = best_score.max(delta_val);
+                continue;
             }
         }
 
-        if !see_ge_cached(board, mv, tp(&QS_SEE_THRESHOLD), &mut see_pins) {
+        if !see_ge_cached(board, mv, qs_see_thresh, &mut see_pins) {
             continue;
         }
 
         let qs_moved_pt = board.piece_type_at(move_from(mv));
-        let qs_captured_pt = board.captured_piece_type(mv);
+        let qs_captured_pt = if cap_flags == FLAG_CASTLE { NO_PIECE_TYPE } else { cap_pt };
         let qs_dirty = if let Some(net) = info.nnue_net.as_deref() {
-            build_dirty_piece(mv, board.side_to_move, qs_moved_pt, qs_captured_pt, &board.castle_rooks, net)
+            build_dirty_piece(mv, qs_us, qs_moved_pt, qs_captured_pt, &board.castle_rooks, net)
         } else { DirtyPiece::recompute() };
 
-        {
+        if qs_moved_pt != NO_PIECE_TYPE {
             let qs_idx = (ply as usize).min(MAX_PLY - 1);
-            let qs_mp = board.piece_at(move_from(mv));
-            if qs_mp != NO_PIECE {
-                info.ply_state[qs_idx].moved_piece = go_piece(qs_mp) as u8;
-                info.ply_state[qs_idx].moved_to = move_to(mv);
-            }
+            info.ply_state[qs_idx].moved_piece = go_piece(make_piece(qs_us, qs_moved_pt)) as u8;
+            info.ply_state[qs_idx].moved_to = cap_to;
         }
 
-        info.tt.prefetch(board.key_after(mv));
+        info.tt.prefetch(board.key_after_known(mv, qs_moved_pt, qs_captured_pt));
         if let Some(acc) = &mut info.nnue_acc { acc.push(qs_dirty); }
         if info.threat_stack.active { info.threat_stack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
         if !board.make_move(mv) {
