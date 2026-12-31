@@ -2352,7 +2352,111 @@ unsafe fn dual_l1_dequant_avx2(
 /// - `h2.len() >= 32`
 /// - `biases` contiguous at `l2_off`: `biases[l2_off..l2_off+32]`
 /// - `l2_w` is the active bucket's contiguous 64B-aligned `[l1_out_count][32]` block
+/// Fused L2 matmul + SCReLU/CReLU activation + canonical 8-lane L3 output dot
+/// for `l2 == 32` (AVX-512 + AVX-2 FMA). Keeps all 32 floats in registers,
+/// eliminating `h2_storage` stack traffic and the ZMM->YMM STLF split while
+/// preserving bit-exact `dot_out_canonical` association.
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn l2_act_out_avx512_x32(
+    l1_out: &[f32],
+    l1_out_count: usize,
+    l2_w: &[f32],
+    l2_off: usize,
+    biases: &[f32],
+    out_w: &[f32],
+    bias: f32,
+    crelu: bool,
+) -> f32 {
+    let mut h_lo = _mm512_loadu_ps(biases.as_ptr().add(l2_off));
+    let mut h_hi = _mm512_loadu_ps(biases.as_ptr().add(l2_off + 16));
+    let mut wp = l2_w.as_ptr();
+    for i in 0..l1_out_count {
+        let v = *l1_out.get_unchecked(i);
+        let bcast = _mm512_set1_ps(v);
+        h_lo = _mm512_fmadd_ps(bcast, _mm512_loadu_ps(wp), h_lo);
+        h_hi = _mm512_fmadd_ps(bcast, _mm512_loadu_ps(wp.add(16)), h_hi);
+        wp = wp.add(32);
+    }
+    let zeros = _mm512_setzero_ps();
+    let ones = _mm512_set1_ps(1.0);
+    h_lo = _mm512_max_ps(zeros, _mm512_min_ps(ones, h_lo));
+    h_hi = _mm512_max_ps(zeros, _mm512_min_ps(ones, h_hi));
+    if !crelu {
+        h_lo = _mm512_mul_ps(h_lo, h_lo);
+        h_hi = _mm512_mul_ps(h_hi, h_hi);
+    }
+    // Extract 4 x 8-lane YMM registers and fold in canonical 8-lane order.
+    let a0 = _mm512_castps512_ps256(h_lo);
+    let a1 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(h_lo)));
+    let a2 = _mm512_castps512_ps256(h_hi);
+    let a3 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(h_hi)));
+    let bp = out_w.as_ptr();
+    let p0 = _mm256_mul_ps(a0, _mm256_loadu_ps(bp));
+    let p1 = _mm256_fmadd_ps(a1, _mm256_loadu_ps(bp.add(8)), p0);
+    let p2 = _mm256_fmadd_ps(a2, _mm256_loadu_ps(bp.add(16)), p1);
+    let p3 = _mm256_fmadd_ps(a3, _mm256_loadu_ps(bp.add(24)), p2);
+    let lo = _mm256_castps256_ps128(p3);
+    let hi = _mm256_extractf128_ps(p3, 1);
+    let s = _mm_add_ps(lo, hi);
+    let s = _mm_hadd_ps(s, s);
+    let s = _mm_hadd_ps(s, s);
+    bias + _mm_cvtss_f32(s)
+}
+
+/// Fused L2 matmul + SCReLU/CReLU activation + canonical 8-lane L3 output dot
+/// for `l2 == 32` (AVX-2 + FMA). Keeps all 32 floats in 4 YMM registers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn l2_act_out_avx2_x32(
+    l1_out: &[f32],
+    l1_out_count: usize,
+    l2_w: &[f32],
+    l2_off: usize,
+    biases: &[f32],
+    out_w: &[f32],
+    bias: f32,
+    crelu: bool,
+) -> f32 {
+    let mut h0 = _mm256_loadu_ps(biases.as_ptr().add(l2_off));
+    let mut h1 = _mm256_loadu_ps(biases.as_ptr().add(l2_off + 8));
+    let mut h2 = _mm256_loadu_ps(biases.as_ptr().add(l2_off + 16));
+    let mut h3 = _mm256_loadu_ps(biases.as_ptr().add(l2_off + 24));
+    let mut wp = l2_w.as_ptr();
+    for i in 0..l1_out_count {
+        let bcast = _mm256_set1_ps(*l1_out.get_unchecked(i));
+        h0 = _mm256_fmadd_ps(bcast, _mm256_loadu_ps(wp), h0);
+        h1 = _mm256_fmadd_ps(bcast, _mm256_loadu_ps(wp.add(8)), h1);
+        h2 = _mm256_fmadd_ps(bcast, _mm256_loadu_ps(wp.add(16)), h2);
+        h3 = _mm256_fmadd_ps(bcast, _mm256_loadu_ps(wp.add(24)), h3);
+        wp = wp.add(32);
+    }
+    let zeros = _mm256_setzero_ps();
+    let ones = _mm256_set1_ps(1.0);
+    h0 = _mm256_max_ps(zeros, _mm256_min_ps(ones, h0));
+    h1 = _mm256_max_ps(zeros, _mm256_min_ps(ones, h1));
+    h2 = _mm256_max_ps(zeros, _mm256_min_ps(ones, h2));
+    h3 = _mm256_max_ps(zeros, _mm256_min_ps(ones, h3));
+    if !crelu {
+        h0 = _mm256_mul_ps(h0, h0);
+        h1 = _mm256_mul_ps(h1, h1);
+        h2 = _mm256_mul_ps(h2, h2);
+        h3 = _mm256_mul_ps(h3, h3);
+    }
+    let bp = out_w.as_ptr();
+    let p0 = _mm256_mul_ps(h0, _mm256_loadu_ps(bp));
+    let p1 = _mm256_fmadd_ps(h1, _mm256_loadu_ps(bp.add(8)), p0);
+    let p2 = _mm256_fmadd_ps(h2, _mm256_loadu_ps(bp.add(16)), p1);
+    let p3 = _mm256_fmadd_ps(h3, _mm256_loadu_ps(bp.add(24)), p2);
+    let lo = _mm256_castps256_ps128(p3);
+    let hi = _mm256_extractf128_ps(p3, 1);
+    let s = _mm_add_ps(lo, hi);
+    let s = _mm_hadd_ps(s, s);
+    let s = _mm_hadd_ps(s, s);
+    bias + _mm_cvtss_f32(s)
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 unsafe fn l2_fmadd_avx512_x32(
     l1_out: &[f32],
@@ -2380,7 +2484,7 @@ unsafe fn l2_fmadd_avx512_x32(
 
 /// AVX-2 sibling of `l2_fmadd_avx512_x32`. Same semantics, 8 f32 lanes per
 /// YMM → 4 accumulators for l2 == 32.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn l2_fmadd_avx2_x32(
     l1_out: &[f32],
@@ -2417,7 +2521,7 @@ unsafe fn l2_fmadd_avx2_x32(
 /// AVX-2 f32 SCReLU activation for l2==32 (clamp [0,1] then square).
 /// Replaces the scalar `for k { h2[k].clamp(); h2[k] *= h2[k] }` loop, whose
 /// vminss + vmulss profiled at ~2% of incremental eval cycles on AVX-2.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn screlu_f32_avx2_x32(h2: &mut [f32]) {
     let zeros = _mm256_setzero_ps();
@@ -2433,7 +2537,7 @@ unsafe fn screlu_f32_avx2_x32(h2: &mut [f32]) {
 }
 
 /// AVX-2 f32 CReLU activation for l2==32 (clamp [0,1]).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn crelu_f32_avx2_x32(h2: &mut [f32]) {
     let zeros = _mm256_setzero_ps();
@@ -2494,7 +2598,7 @@ fn dot_out_canonical(a: &[f32], b: &[f32], bias: f32) -> f32 {
     bias + ((s0 + s1) + (s2 + s3))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_fmadd_avx2_x32(a: &[f32], b: &[f32], bias: f32) -> f32 {
     let a0 = _mm256_loadu_ps(a.as_ptr());
@@ -2545,7 +2649,86 @@ unsafe fn find_nnz_chunks_512(packed: &[u8], nnz_indices: &mut [u16], h: usize) 
 ///
 /// Preconditions mirror the x86 sibling: `l2 == 32`, `h2.len() >= 32`, biases
 /// contiguous at `l2_off`, `l2_w` contiguous `[l1_out_count][32]` per bucket.
+/// Fused L2 matmul + SCReLU/CReLU activation + canonical 8-lane L3 output dot
+/// for `l2 == 32` (NEON). Keeps all 32 floats in 8 Q-registers, uses 4-wide
+/// `vfmaq_laneq_f32` for L2, and folds L3 in the exact 8-lane canonical order
+/// of `dot_out_canonical` (bit-for-bit identical across x86 and ARM).
 #[cfg(target_arch = "aarch64")]
+unsafe fn l2_act_out_neon_x32(
+    l1_out: &[f32],
+    l1_out_count: usize,
+    l2_w: &[f32],
+    l2_off: usize,
+    biases: &[f32],
+    out_w: &[f32],
+    bias: f32,
+    crelu: bool,
+) -> f32 {
+    let bp = biases.as_ptr().add(l2_off);
+    let mut acc = [
+        vld1q_f32(bp), vld1q_f32(bp.add(4)), vld1q_f32(bp.add(8)), vld1q_f32(bp.add(12)),
+        vld1q_f32(bp.add(16)), vld1q_f32(bp.add(20)), vld1q_f32(bp.add(24)), vld1q_f32(bp.add(28)),
+    ];
+    let mut wp = l2_w.as_ptr();
+    macro_rules! fma_row_lane {
+        ($v4:expr, $lane:literal) => {
+            acc[0] = vfmaq_laneq_f32::<$lane>(acc[0], vld1q_f32(wp), $v4);
+            acc[1] = vfmaq_laneq_f32::<$lane>(acc[1], vld1q_f32(wp.add(4)), $v4);
+            acc[2] = vfmaq_laneq_f32::<$lane>(acc[2], vld1q_f32(wp.add(8)), $v4);
+            acc[3] = vfmaq_laneq_f32::<$lane>(acc[3], vld1q_f32(wp.add(12)), $v4);
+            acc[4] = vfmaq_laneq_f32::<$lane>(acc[4], vld1q_f32(wp.add(16)), $v4);
+            acc[5] = vfmaq_laneq_f32::<$lane>(acc[5], vld1q_f32(wp.add(20)), $v4);
+            acc[6] = vfmaq_laneq_f32::<$lane>(acc[6], vld1q_f32(wp.add(24)), $v4);
+            acc[7] = vfmaq_laneq_f32::<$lane>(acc[7], vld1q_f32(wp.add(28)), $v4);
+            wp = wp.add(32);
+        };
+    }
+    let mut i = 0usize;
+    while i + 4 <= l1_out_count {
+        let v4 = vld1q_f32(l1_out.as_ptr().add(i));
+        fma_row_lane!(v4, 0);
+        fma_row_lane!(v4, 1);
+        fma_row_lane!(v4, 2);
+        fma_row_lane!(v4, 3);
+        i += 4;
+    }
+    while i < l1_out_count {
+        let v = *l1_out.get_unchecked(i);
+        acc[0] = vfmaq_n_f32(acc[0], vld1q_f32(wp), v);
+        acc[1] = vfmaq_n_f32(acc[1], vld1q_f32(wp.add(4)), v);
+        acc[2] = vfmaq_n_f32(acc[2], vld1q_f32(wp.add(8)), v);
+        acc[3] = vfmaq_n_f32(acc[3], vld1q_f32(wp.add(12)), v);
+        acc[4] = vfmaq_n_f32(acc[4], vld1q_f32(wp.add(16)), v);
+        acc[5] = vfmaq_n_f32(acc[5], vld1q_f32(wp.add(20)), v);
+        acc[6] = vfmaq_n_f32(acc[6], vld1q_f32(wp.add(24)), v);
+        acc[7] = vfmaq_n_f32(acc[7], vld1q_f32(wp.add(28)), v);
+        wp = wp.add(32);
+        i += 1;
+    }
+    let zeros = vdupq_n_f32(0.0);
+    let ones = vdupq_n_f32(1.0);
+    for k in 0..8 {
+        let c = vmaxq_f32(zeros, vminq_f32(ones, acc[k]));
+        acc[k] = if crelu { c } else { vmulq_f32(c, c) };
+    }
+    // Canonical 8-lane L3 output dot (matches dot_out_canonical bit-for-bit):
+    // p_lo = lanes [0..4], p_hi = lanes [4..8] across 4 groups of 8.
+    let op = out_w.as_ptr();
+    let mut p_lo = vmulq_f32(acc[0], vld1q_f32(op));
+    let mut p_hi = vmulq_f32(acc[1], vld1q_f32(op.add(4)));
+    p_lo = vfmaq_f32(p_lo, acc[2], vld1q_f32(op.add(8)));
+    p_hi = vfmaq_f32(p_hi, acc[3], vld1q_f32(op.add(12)));
+    p_lo = vfmaq_f32(p_lo, acc[4], vld1q_f32(op.add(16)));
+    p_hi = vfmaq_f32(p_hi, acc[5], vld1q_f32(op.add(20)));
+    p_lo = vfmaq_f32(p_lo, acc[6], vld1q_f32(op.add(24)));
+    p_hi = vfmaq_f32(p_hi, acc[7], vld1q_f32(op.add(28)));
+    let s = vaddq_f32(p_lo, p_hi);
+    let s = vpaddq_f32(s, s);
+    let s = vpaddq_f32(s, s);
+    bias + vgetq_lane_f32::<0>(s)
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
 unsafe fn l2_fmadd_neon_x32(
     l1_out: &[f32],
     l1_out_count: usize,
@@ -2578,7 +2761,7 @@ unsafe fn l2_fmadd_neon_x32(
 
 /// NEON f32 SCReLU activation for l2==32 (clamp [0,1] then square). Mirror of
 /// `screlu_f32_avx2_x32`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 unsafe fn screlu_f32_neon_x32(h2: &mut [f32]) {
     let zeros = vdupq_n_f32(0.0);
     let ones = vdupq_n_f32(1.0);
@@ -2593,7 +2776,7 @@ unsafe fn screlu_f32_neon_x32(h2: &mut [f32]) {
 
 /// NEON f32 CReLU activation for l2==32 (clamp [0,1]). Mirror of
 /// `crelu_f32_avx2_x32`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 unsafe fn crelu_f32_neon_x32(h2: &mut [f32]) {
     let zeros = vdupq_n_f32(0.0);
     let ones = vdupq_n_f32(1.0);
@@ -4498,7 +4681,11 @@ impl NNUENet {
         }
 
         #[cfg(target_arch = "aarch64")]
-        {
+        let neon_fused_l1 = !has_threats
+            && matches!(self.l1_kernel, L1Kernel::DenseNeonDotprod | L1Kernel::DenseNeonDotprodL1_32);
+
+        #[cfg(target_arch = "aarch64")]
+        if !neon_fused_l1 {
             unsafe {
                 if has_threats {
                     neon_pairwise_pack_impl::<true>(stm_acc, stm_threat.as_ptr(), stm_pw_ptr, pw);
@@ -4838,23 +5025,41 @@ impl NNUENet {
             #[cfg(target_arch = "aarch64")]
             L1Kernel::DenseNeonDotprod => {
                 unsafe {
-                    crate::sparse_l1::dense_l1_neon_dotprod(
-                        &stm_pw[..pw], &ntm_pw[..pw], pw,
-                        l1_sparse,
-                        &self.l1_biases[l1_off..l1_off + 16],
-                        pw_scale, hidden32_ptr,
-                    );
+                    if neon_fused_l1 {
+                        crate::sparse_l1::dense_l1_neon_dotprod_from_acc(
+                            stm_acc, ntm_acc, pw,
+                            l1_sparse,
+                            &self.l1_biases[l1_off..l1_off + 16],
+                            pw_scale, hidden32_ptr,
+                        );
+                    } else {
+                        crate::sparse_l1::dense_l1_neon_dotprod(
+                            &stm_pw[..pw], &ntm_pw[..pw], pw,
+                            l1_sparse,
+                            &self.l1_biases[l1_off..l1_off + 16],
+                            pw_scale, hidden32_ptr,
+                        );
+                    }
                 }
             }
             #[cfg(target_arch = "aarch64")]
             L1Kernel::DenseNeonDotprodL1_32 => {
                 unsafe {
-                    crate::sparse_l1::dense_l1_neon_dotprod_l1_32(
-                        &stm_pw[..pw], &ntm_pw[..pw], pw,
-                        l1_sparse,
-                        &self.l1_biases[l1_off..l1_off + 32],
-                        pw_scale, hidden32_ptr,
-                    );
+                    if neon_fused_l1 {
+                        crate::sparse_l1::dense_l1_neon_dotprod_l1_32_from_acc(
+                            stm_acc, ntm_acc, pw,
+                            l1_sparse,
+                            &self.l1_biases[l1_off..l1_off + 32],
+                            pw_scale, hidden32_ptr,
+                        );
+                    } else {
+                        crate::sparse_l1::dense_l1_neon_dotprod_l1_32(
+                            &stm_pw[..pw], &ntm_pw[..pw], pw,
+                            l1_sparse,
+                            &self.l1_biases[l1_off..l1_off + 32],
+                            pw_scale, hidden32_ptr,
+                        );
+                    }
                 }
             }
             #[cfg(target_arch = "aarch64")]
@@ -4940,129 +5145,60 @@ impl NNUENet {
             let l2 = if self.bucketed_hidden { l2_pb } else { self.l2_size };
             let l2_w_base = if self.bucketed_hidden { bucket * self.l2_bucket_stride } else { 0 };
             let l2_w = &self.l2_weights_f[l2_w_base..];
-            // MaybeUninit: same memset-skip pattern as stm_pw / ntm_pw above.
-            // h2 is fully initialised by either l2_fmadd_avx512_x32 (writes all
-            // 32 lanes from biases+fmadd) or the manual `for k in 0..l2 { h2[k] = bias }`
-            // loop. Tail [l2..H2_BUF] never read.
+            let crelu = self.crelu_hidden.load(std::sync::atomic::Ordering::Relaxed);
+            let out_w = &self.out_weights_f[bucket * l2_pb..bucket * l2_pb + l2_pb];
+            let bias = self.out_bias_f[bucket];
+
+            // Fast path: fused L2 + SCReLU/CReLU + canonical 8-lane L3 in registers.
+            #[cfg(target_arch = "x86_64")]
+            if l2 == 32 && self.has_avx2 {
+                let out_f = unsafe {
+                    if self.has_avx512 {
+                        l2_act_out_avx512_x32(
+                            l1_out, l1_out_count, l2_w, l2_off,
+                            &self.l2_biases_f, &out_w[..32], bias, crelu,
+                        )
+                    } else {
+                        l2_act_out_avx2_x32(
+                            l1_out, l1_out_count, l2_w, l2_off,
+                            &self.l2_biases_f, &out_w[..32], bias, crelu,
+                        )
+                    }
+                };
+                return ((out_f + raw_f) * EVAL_SCALE as f32) as i32;
+            }
+            #[cfg(target_arch = "aarch64")]
+            if l2 == 32 && self.has_neon {
+                let out_f = unsafe {
+                    l2_act_out_neon_x32(
+                        l1_out, l1_out_count, l2_w, l2_off,
+                        &self.l2_biases_f, &out_w[..32], bias, crelu,
+                    )
+                };
+                return ((out_f + raw_f) * EVAL_SCALE as f32) as i32;
+            }
+
+            // Scalar fallback for off-shape l2 != 32 or non-SIMD targets.
             const H2_BUF: usize = NNUE_L2_BUF;  // l2 ≤ 128
-            // Real assert, not debug_assert — see HIDDEN32_BUF above.
             assert!(l2 <= H2_BUF, "l2 {} exceeds H2_BUF {}", l2, H2_BUF);
             let mut h2_storage = std::mem::MaybeUninit::<[f32; H2_BUF]>::uninit();
             let h2_ptr = scratch_ptr!(h2_storage, f32);
-            #[cfg(target_arch = "x86_64")]
-            if self.has_avx512 && l2 == 32 {
-                unsafe {
-                    l2_fmadd_avx512_x32(
-                        l1_out, l1_out_count,
-                        l2_w, l2_off,
-                        &self.l2_biases_f, h2_ptr,
-                    );
-                }
-            } else if self.has_avx2 && l2 == 32 {
-                unsafe {
-                    l2_fmadd_avx2_x32(
-                        l1_out, l1_out_count,
-                        l2_w, l2_off,
-                        &self.l2_biases_f, h2_ptr,
-                    );
-                }
-            } else {
-                for k in 0..l2 {
-                    unsafe { h2_ptr.add(k).write(self.l2_biases_f[l2_off + k]); }
-                }
-                let h2 = scratch_slice!(mut h2_ptr, l2);
-                for i in 0..l1_out_count {
-                    if l1_out[i] == 0.0 { continue; }
-                    let row = i * l2;
-                    for k in 0..l2 {
-                        h2[k] += l1_out[i] * l2_w[row + k];
-                    }
-                }
-            }
-            #[cfg(target_arch = "aarch64")]
-            if self.has_neon && l2 == 32 {
-                unsafe {
-                    l2_fmadd_neon_x32(
-                        l1_out, l1_out_count,
-                        l2_w, l2_off,
-                        &self.l2_biases_f, h2_ptr,
-                    );
-                }
-            } else {
-                for k in 0..l2 {
-                    unsafe { h2_ptr.add(k).write(self.l2_biases_f[l2_off + k]); }
-                }
-                let h2 = scratch_slice!(mut h2_ptr, l2);
-                for i in 0..l1_out_count {
-                    if l1_out[i] == 0.0 { continue; }
-                    let row = i * l2;
-                    for k in 0..l2 {
-                        h2[k] += l1_out[i] * l2_w[row + k];
-                    }
-                }
-            }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            {
-                for k in 0..l2 {
-                    unsafe { h2_ptr.add(k).write(self.l2_biases_f[l2_off + k]); }
-                }
-                let h2 = scratch_slice!(mut h2_ptr, l2);
-                for i in 0..l1_out_count {
-                    if l1_out[i] == 0.0 { continue; }
-                    let row = i * l2;
-                    for k in 0..l2 {
-                        h2[k] += l1_out[i] * l2_w[row + k];
-                    }
-                }
+            for k in 0..l2 {
+                unsafe { h2_ptr.add(k).write(self.l2_biases_f[l2_off + k]); }
             }
             let h2 = scratch_slice!(mut h2_ptr, l2);
-            let crelu = self.crelu_hidden.load(std::sync::atomic::Ordering::Relaxed);
-            #[cfg(target_arch = "x86_64")]
-            if self.has_avx2 && l2 == 32 {
-                unsafe {
-                    if crelu { crelu_f32_avx2_x32(&mut h2[..32]); }
-                    else { screlu_f32_avx2_x32(&mut h2[..32]); }
+            for i in 0..l1_out_count {
+                if l1_out[i] == 0.0 { continue; }
+                let row = i * l2;
+                for k in 0..l2 {
+                    h2[k] += l1_out[i] * l2_w[row + k];
                 }
-            } else if crelu {
-                for k in 0..l2 { h2[k] = h2[k].clamp(0.0, 1.0); } // CReLU
-            } else {
-                for k in 0..l2 { h2[k] = h2[k].clamp(0.0, 1.0); h2[k] *= h2[k]; } // SCReLU
             }
-            #[cfg(target_arch = "aarch64")]
-            if self.has_neon && l2 == 32 {
-                unsafe {
-                    if crelu { crelu_f32_neon_x32(&mut h2[..32]); }
-                    else { screlu_f32_neon_x32(&mut h2[..32]); }
-                }
-            } else if crelu {
-                for k in 0..l2 { h2[k] = h2[k].clamp(0.0, 1.0); }
-            } else {
-                for k in 0..l2 { h2[k] = h2[k].clamp(0.0, 1.0); h2[k] *= h2[k]; }
-            }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             if crelu {
                 for k in 0..l2 { h2[k] = h2[k].clamp(0.0, 1.0); }
             } else {
                 for k in 0..l2 { h2[k] = h2[k].clamp(0.0, 1.0); h2[k] *= h2[k]; }
             }
-            let out_w = &self.out_weights_f[bucket * l2_pb..bucket * l2_pb + l2_pb];
-            let bias = self.out_bias_f[bucket];
-            // Output dot. ONE association everywhere — see `dot_out_canonical`
-            // for why, and for what three of them cost us. The AVX-2 kernel is
-            // kept because it IS that association in vector form and going
-            // scalar on x86 measured +0.43%; every other path folds identically
-            // in `dot_out_canonical`. There is deliberately no AVX-512 or NEON
-            // specialisation: 32 multiply-adds once per evaluation are dwarfed
-            // by the ~16K-MAC L1 matmul feeding them, so a wider kernel buys
-            // nothing measurable and each new one is another chance to fold in
-            // a different order.
-            #[cfg(target_arch = "x86_64")]
-            let out_f = if self.has_avx2 && l2 == 32 {
-                unsafe { dot_fmadd_avx2_x32(&h2[..32], &out_w[..32], bias) }
-            } else {
-                dot_out_canonical(&h2[..l2], &out_w[..l2], bias)
-            };
-            #[cfg(not(target_arch = "x86_64"))]
             let out_f = dot_out_canonical(&h2[..l2], &out_w[..l2], bias);
             return ((out_f + raw_f) * EVAL_SCALE as f32) as i32;
         }
@@ -7558,9 +7694,10 @@ unsafe fn finny_batch_apply_neon(
 }
 
 
-/// Count total pieces on the board.
+/// Count total pieces on the board (maintained incrementally on `Board`).
+#[inline(always)]
 pub fn piece_count(board: &Board) -> u32 {
-    popcount(board.occupied())
+    board.piece_count as u32
 }
 
 // Binary read helpers

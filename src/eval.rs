@@ -16,7 +16,21 @@
 // safety (EDGE=100 hung rooks). Env-tunable for sweeping the sweet spot.
 #[inline(always)]
 fn mopup_params() -> (i32, i32, i32) { (70, 15, 80) }
+#[inline(always)]
 fn endgame_mopup(board: &crate::board::Board) -> i32 {
+    let w = board.colors[0];
+    let b = board.colors[1];
+    // Fast path: both sides have at least 2 pieces (>99% of evals).
+    // Avoids two popcounts on every NNUE evaluation.
+    if (w & w.wrapping_sub(1)) != 0 && (b & b.wrapping_sub(1)) != 0 {
+        return 0;
+    }
+    endgame_mopup_cold(board)
+}
+
+#[cold]
+#[inline(never)]
+fn endgame_mopup_cold(board: &crate::board::Board) -> i32 {
     use crate::bitboard::popcount;
     let (k, b, n) = (crate::types::KING as usize, crate::types::BISHOP as usize,
                      crate::types::KNIGHT as usize);
@@ -64,6 +78,17 @@ pub fn evaluate_nnue(
     threat_stack: &crate::threat_accum::ThreatStack,
 ) -> i32 {
     acc.materialize(net, board);
+    evaluate_nnue_materialized(board, net, acc, threat_stack)
+}
+
+/// Inner NNUE evaluation for callers that have already materialized `acc`.
+#[inline]
+pub fn evaluate_nnue_materialized(
+    board: &crate::board::Board,
+    net: &crate::nnue::NNUENet,
+    acc: &crate::nnue::NNUEAccumulator,
+    threat_stack: &crate::threat_accum::ThreatStack,
+) -> i32 {
     let pc = crate::nnue::piece_count(board);
 
     // DEBUG: compare ThreatStack vs full recompute

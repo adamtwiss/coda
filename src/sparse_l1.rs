@@ -1335,6 +1335,160 @@ pub unsafe fn dense_l1_neon_dotprod_l1_32(
     }
 }
 
+/// Fused pairwise-pack + column-major dense L1 `SDOT` on aarch64 (`L1 == 16`,
+/// no separate threat buffer). Computes each 16-byte pairwise-packed vector
+/// `v_in` directly in registers from `stm_acc`/`ntm_acc` using the exact
+/// `vshrn_n_u16::<8>` + `vshrn_high_n_u16::<8>` + `vshrq_n_u8::<1>` sequence
+/// and feeds it immediately into the 16 indexed `SDOT` ops — eliminating the
+/// 1 KB `stm_pw`/`ntm_pw` stack round-trip on production fused-threat nets.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+pub unsafe fn dense_l1_neon_dotprod_from_acc(
+    stm_acc: &[i16],
+    ntm_acc: &[i16],
+    pw: usize,
+    sparse_weights: &[i8],
+    bias: &[i16],
+    bias_scale: i32,
+    output: *mut i32,
+) {
+    use std::arch::aarch64::*;
+    debug_assert!(pw.is_multiple_of(16));
+    debug_assert!(stm_acc.len() >= 2 * pw && ntm_acc.len() >= 2 * pw);
+    debug_assert!(sparse_weights.len() >= (pw / 2) * 64);
+    debug_assert!(bias.len() >= 16);
+
+    let zero = vdupq_n_s16(0);
+    let qa = vdupq_n_s16(255);
+
+    let mut a0 = vdupq_n_s32(0);
+    let mut a1 = vdupq_n_s32(0);
+    let mut a2 = vdupq_n_s32(0);
+    let mut a3 = vdupq_n_s32(0);
+    let mut b0 = vdupq_n_s32(0);
+    let mut b1 = vdupq_n_s32(0);
+    let mut b2 = vdupq_n_s32(0);
+    let mut b3 = vdupq_n_s32(0);
+
+    let mut w_ptr = sparse_weights.as_ptr();
+    for acc_ptr in [stm_acc.as_ptr(), ntm_acc.as_ptr()] {
+        let mut i = 0usize;
+        while i < pw {
+            let ca0 = vminq_s16(vmaxq_s16(vld1q_s16(acc_ptr.add(i)), zero), qa);
+            let cb0 = vminq_s16(vmaxq_s16(vld1q_s16(acc_ptr.add(pw + i)), zero), qa);
+            let ca1 = vminq_s16(vmaxq_s16(vld1q_s16(acc_ptr.add(i + 8)), zero), qa);
+            let cb1 = vminq_s16(vmaxq_s16(vld1q_s16(acc_ptr.add(pw + i + 8)), zero), qa);
+            let prod0 = vmulq_s16(ca0, cb0);
+            let prod1 = vmulq_s16(ca1, cb1);
+            let lo = vshrn_n_u16::<8>(vreinterpretq_u16_s16(prod0));
+            let packed = vshrq_n_u8::<1>(vshrn_high_n_u16::<8>(lo, vreinterpretq_u16_s16(prod1)));
+            let v_in = vreinterpretq_s8_u8(packed);
+
+            a0 = vdotq_laneq_s32::<0>(a0, vld1q_s8(w_ptr), v_in);
+            a1 = vdotq_laneq_s32::<0>(a1, vld1q_s8(w_ptr.add(16)), v_in);
+            a2 = vdotq_laneq_s32::<0>(a2, vld1q_s8(w_ptr.add(32)), v_in);
+            a3 = vdotq_laneq_s32::<0>(a3, vld1q_s8(w_ptr.add(48)), v_in);
+
+            b0 = vdotq_laneq_s32::<1>(b0, vld1q_s8(w_ptr.add(64)), v_in);
+            b1 = vdotq_laneq_s32::<1>(b1, vld1q_s8(w_ptr.add(80)), v_in);
+            b2 = vdotq_laneq_s32::<1>(b2, vld1q_s8(w_ptr.add(96)), v_in);
+            b3 = vdotq_laneq_s32::<1>(b3, vld1q_s8(w_ptr.add(112)), v_in);
+
+            a0 = vdotq_laneq_s32::<2>(a0, vld1q_s8(w_ptr.add(128)), v_in);
+            a1 = vdotq_laneq_s32::<2>(a1, vld1q_s8(w_ptr.add(144)), v_in);
+            a2 = vdotq_laneq_s32::<2>(a2, vld1q_s8(w_ptr.add(160)), v_in);
+            a3 = vdotq_laneq_s32::<2>(a3, vld1q_s8(w_ptr.add(176)), v_in);
+
+            b0 = vdotq_laneq_s32::<3>(b0, vld1q_s8(w_ptr.add(192)), v_in);
+            b1 = vdotq_laneq_s32::<3>(b1, vld1q_s8(w_ptr.add(208)), v_in);
+            b2 = vdotq_laneq_s32::<3>(b2, vld1q_s8(w_ptr.add(224)), v_in);
+            b3 = vdotq_laneq_s32::<3>(b3, vld1q_s8(w_ptr.add(240)), v_in);
+
+            w_ptr = w_ptr.add(256);
+            i += 16;
+        }
+    }
+
+    let vscale = vdupq_n_s32(bias_scale);
+    let bias0 = vld1q_s16(bias.as_ptr());
+    let bias1 = vld1q_s16(bias.as_ptr().add(8));
+    let r0 = vmlaq_s32(vaddq_s32(a0, b0), vmovl_s16(vget_low_s16(bias0)), vscale);
+    let r1 = vmlaq_s32(vaddq_s32(a1, b1), vmovl_high_s16(bias0), vscale);
+    let r2 = vmlaq_s32(vaddq_s32(a2, b2), vmovl_s16(vget_low_s16(bias1)), vscale);
+    let r3 = vmlaq_s32(vaddq_s32(a3, b3), vmovl_high_s16(bias1), vscale);
+
+    vst1q_s32(output, r0);
+    vst1q_s32(output.add(4), r1);
+    vst1q_s32(output.add(8), r2);
+    vst1q_s32(output.add(12), r3);
+}
+
+/// Fused pairwise-pack + column-major dense L1 `SDOT` on aarch64 (`L1 == 32`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+pub unsafe fn dense_l1_neon_dotprod_l1_32_from_acc(
+    stm_acc: &[i16],
+    ntm_acc: &[i16],
+    pw: usize,
+    sparse_weights: &[i8],
+    bias: &[i16],
+    bias_scale: i32,
+    output: *mut i32,
+) {
+    use std::arch::aarch64::*;
+    debug_assert!(pw.is_multiple_of(16));
+    debug_assert!(stm_acc.len() >= 2 * pw && ntm_acc.len() >= 2 * pw);
+    debug_assert!(sparse_weights.len() >= (pw / 2) * 128);
+    debug_assert!(bias.len() >= 32);
+
+    let zero = vdupq_n_s16(0);
+    let qa = vdupq_n_s16(255);
+    let mut a = [vdupq_n_s32(0); 8];
+    let mut w_ptr = sparse_weights.as_ptr();
+    macro_rules! step_chunk {
+        ($lane:literal, $v_in:expr) => {
+            a[0] = vdotq_laneq_s32::<$lane>(a[0], vld1q_s8(w_ptr), $v_in);
+            a[1] = vdotq_laneq_s32::<$lane>(a[1], vld1q_s8(w_ptr.add(16)), $v_in);
+            a[2] = vdotq_laneq_s32::<$lane>(a[2], vld1q_s8(w_ptr.add(32)), $v_in);
+            a[3] = vdotq_laneq_s32::<$lane>(a[3], vld1q_s8(w_ptr.add(48)), $v_in);
+            a[4] = vdotq_laneq_s32::<$lane>(a[4], vld1q_s8(w_ptr.add(64)), $v_in);
+            a[5] = vdotq_laneq_s32::<$lane>(a[5], vld1q_s8(w_ptr.add(80)), $v_in);
+            a[6] = vdotq_laneq_s32::<$lane>(a[6], vld1q_s8(w_ptr.add(96)), $v_in);
+            a[7] = vdotq_laneq_s32::<$lane>(a[7], vld1q_s8(w_ptr.add(112)), $v_in);
+            w_ptr = w_ptr.add(128);
+        };
+    }
+
+    for acc_ptr in [stm_acc.as_ptr(), ntm_acc.as_ptr()] {
+        let mut i = 0usize;
+        while i < pw {
+            let ca0 = vminq_s16(vmaxq_s16(vld1q_s16(acc_ptr.add(i)), zero), qa);
+            let cb0 = vminq_s16(vmaxq_s16(vld1q_s16(acc_ptr.add(pw + i)), zero), qa);
+            let ca1 = vminq_s16(vmaxq_s16(vld1q_s16(acc_ptr.add(i + 8)), zero), qa);
+            let cb1 = vminq_s16(vmaxq_s16(vld1q_s16(acc_ptr.add(pw + i + 8)), zero), qa);
+            let prod0 = vmulq_s16(ca0, cb0);
+            let prod1 = vmulq_s16(ca1, cb1);
+            let lo = vshrn_n_u16::<8>(vreinterpretq_u16_s16(prod0));
+            let packed = vshrq_n_u8::<1>(vshrn_high_n_u16::<8>(lo, vreinterpretq_u16_s16(prod1)));
+            let v_in = vreinterpretq_s8_u8(packed);
+            step_chunk!(0, v_in);
+            step_chunk!(1, v_in);
+            step_chunk!(2, v_in);
+            step_chunk!(3, v_in);
+            i += 16;
+        }
+    }
+
+    let vscale = vdupq_n_s32(bias_scale);
+    for g in 0..4 {
+        let bv = vld1q_s16(bias.as_ptr().add(g * 8));
+        let r0 = vmlaq_s32(a[g * 2], vmovl_s16(vget_low_s16(bv)), vscale);
+        let r1 = vmlaq_s32(a[g * 2 + 1], vmovl_high_s16(bv), vscale);
+        vst1q_s32(output.add(g * 8), r0);
+        vst1q_s32(output.add(g * 8 + 4), r1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

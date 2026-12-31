@@ -1048,11 +1048,7 @@ pub fn tp10(param: &AtomicI32) -> i32 {
 /// pruning in negamax, so both read the same notion of game phase.
 #[inline(always)]
 pub fn phase_material(board: &Board) -> i32 {
-    let knights = popcount(board.pieces[KNIGHT as usize]) as i32 * 422;
-    let bishops = popcount(board.pieces[BISHOP as usize]) as i32 * 422;
-    let rooks = popcount(board.pieces[ROOK as usize]) as i32 * 642;
-    let queens = popcount(board.pieces[QUEEN as usize]) as i32 * 1015;
-    knights + bishops + rooks + queens
+    board.phase_material as i32
 }
 
 /// Phase blend between a middlegame and an endgame endpoint on
@@ -2390,149 +2386,20 @@ impl SearchInfo {
             }
         }
         let score = if let (Some(net), Some(acc)) = (&self.nnue_net, &mut self.nnue_acc) {
-            let s = evaluate_nnue(board, net, acc, &self.threat_stack);
-            // NNUE verification: recompute from scratch and compare
-            static VERIFY_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            static VERIFY_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            static VERIFY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if *VERIFY_ENABLED.get_or_init(|| std::env::var("CODA_VERIFY_NNUE").is_ok()) {
-                let n = VERIFY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Compare the accumulator itself, not only the eval it
-                // produces: a small drift can round to the same score. Under
-                // threat fusion this is the whole psq + threat value.
-                let live: Vec<i16> = [acc.white(), acc.black()].concat();
-                acc.force_recompute(net, board);
-                if live[..] != [acc.white(), acc.black()].concat()[..] {
-                    static ACC_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    let m = ACC_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if m < 20 {
-                        eprintln!("NNUE ACCUMULATOR MISMATCH n={} hash={:016x} fused={}", n, board.hash, fused);
-                    }
-                    if std::env::var("CODA_VERIFY_THREATS").as_deref() == Ok("panic") {
-                        panic!("NNUE accumulator mismatch (CODA_VERIFY_THREATS=panic)");
-                    }
-                }
-                let s2 = evaluate_nnue(board, net, acc, &self.threat_stack);
-                if s != s2 {
-                    let m = VERIFY_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if m < 20 {
-                        eprintln!("NNUE MISMATCH n={} hash={:016x} incremental={} recomputed={} diff={}",
-                            n, board.hash, s, s2, s - s2);
-                    }
-                }
-                if n == 9999 {
-                    let mm = VERIFY_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed);
-                    eprintln!("NNUE verify: {}/{} mismatches after 10000 evals", mm, n + 1);
-                }
-
-                // ---------------------------------------------------------------
-                // THREAT-ACCUMULATOR VERIFICATION (diagnostic).
-                // The PSQ force_recompute above is blind to threat drift: it
-                // re-evaluates with the SAME (possibly desynced) threat_stack.
-                // Here we additionally recompute the threat features from
-                // scratch (full enumeration, same procedure as
-                // ThreatStack::refresh) into LOCAL buffers and compare against
-                // the live incremental accumulator for both perspectives.
-                // Strictly read-only w.r.t. the stack — nothing the search
-                // uses is perturbed. Opt-in via CODA_VERIFY_NNUE (this whole
-                // block); CODA_VERIFY_THREATS=panic upgrades mismatch to panic.
-                // ---------------------------------------------------------------
-                // Under threat fusion the stack's value arrays are not
-                // maintained; the check above already compared the combined
-                // accumulator against a from-scratch rebuild of both halves.
-                if self.threat_stack.active && net.has_threats && !fused {
-                    static THREAT_PANIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    static THREAT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    static THREAT_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    let do_panic = *THREAT_PANIC.get_or_init(|| {
-                        std::env::var("CODA_VERIFY_THREATS").as_deref() == Ok("panic")
-                    });
-                    let tn = THREAT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let h = net.hidden_size;
-                    let occ = board.colors[0] | board.colors[1];
-                    for pov in [WHITE, BLACK] {
-                        let ksq = (board.pieces[KING as usize] & board.colors[pov as usize])
-                            .trailing_zeros();
-                        let mirrored = (ksq % 8) >= 4;
-                        // Collect scratch feature indices with the SAME bound as
-                        // refresh (MAX_ACTIVE_THREAT_FEATURES) so the verifier can
-                        // never be blind to a refresh truncation — a prior shared
-                        // 256 cap made both sides truncate identically and agree.
-                        let mut indices =
-                            [0usize; crate::threat_accum::MAX_ACTIVE_THREAT_FEATURES];
-                        let mut ni = 0usize;
-                        let mut overflow = false;
-                        crate::threats::enumerate_threats(
-                            &board.pieces, &board.colors, &board.mailbox,
-                            occ, pov, mirrored,
-                            |idx| {
-                                if idx < net.num_threat_features {
-                                    if ni < crate::threat_accum::MAX_ACTIVE_THREAT_FEATURES {
-                                        indices[ni] = idx; ni += 1;
-                                    } else { overflow = true; }
-                                }
-                            },
-                        );
-                        // Pawn-pair rows share the threat weight array above the
-                        // threat block; refresh appends them, so the scratch sum
-                        // must too or every pawn-pair net reads as a mismatch.
-                        if self.threat_stack.pp_features > 0 {
-                            crate::pawn_pair::enumerate_pawn_pairs(
-                                board.pieces[PAWN as usize], &board.colors, pov, mirrored,
-                                |pp_idx| {
-                                    if ni < crate::threat_accum::MAX_ACTIVE_THREAT_FEATURES {
-                                        indices[ni] = net.num_threat_features + pp_idx; ni += 1;
-                                    } else { overflow = true; }
-                                },
-                            );
-                        }
-                        let mut check = [0i16; crate::threat_accum::MAX_FT_SIZE];
-                        crate::threats::add_weight_rows(
-                            &mut check[..h], &net.threat_weights, h, &indices[..ni]);
-                        let live = self.threat_stack.values(pov);
-                        if &check[..h] != live {
-                            let m = THREAT_MISMATCHES
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if m < 40 || do_panic {
-                                let mut nch = 0usize;
-                                let mut l1: i64 = 0;
-                                let mut firsts = String::new();
-                                for j in 0..h {
-                                    let d = live[j] as i64 - check[j] as i64;
-                                    if d != 0 {
-                                        if nch < 8 {
-                                            firsts.push_str(&format!(
-                                                " ch{}:{}(live)vs{}(scratch)", j, live[j], check[j]));
-                                        }
-                                        nch += 1;
-                                        l1 += d.abs();
-                                    }
-                                }
-                                eprintln!(
-                                    "THREAT MISMATCH n={} pov={} ply={} fen=\"{}\" hash={:016x} \
-                                     diff_channels={} l1={} scratch_feats={}{} overflow={}{}",
-                                    tn,
-                                    if pov == WHITE { "W" } else { "B" },
-                                    self.threat_stack.index(),
-                                    board.to_fen(), board.hash,
-                                    nch, l1, ni, firsts, overflow,
-                                    if do_panic { " [panic mode]" } else { "" },
-                                );
-                            }
-                            if do_panic {
-                                panic!("THREAT MISMATCH (CODA_VERIFY_THREATS=panic): fen={}",
-                                    board.to_fen());
-                            }
-                        }
-                    }
-                    // Periodic summary so long runs report even without mismatches.
-                    if tn == 9_999 || (tn > 0 && tn % 1_000_000 == 0) {
-                        let mm = THREAT_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed);
-                        eprintln!("THREAT verify: {}/{} mismatches after {} verified evals",
-                            mm, tn + 1, tn + 1);
-                    }
-                }
-                s2 // use recomputed value when verifying
+            let s = if fused {
+                crate::eval::evaluate_nnue_materialized(board, net, acc, &self.threat_stack)
+            } else {
+                evaluate_nnue(board, net, acc, &self.threat_stack)
+            };
+            // Out-of-line diagnostic verification (CODA_VERIFY_NNUE): keeps
+            // the 10 KB scratch arrays and OnceLock Acquire off eval()'s hot path.
+            static VERIFY_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            let mut vs = VERIFY_STATE.load(Ordering::Relaxed);
+            if vs == 0 {
+                vs = Self::init_verify_nnue_state(&VERIFY_STATE);
+            }
+            if vs == 2 {
+                Self::verify_nnue_eval_cold(board, net, acc, &self.threat_stack, s, fused)
             } else {
                 s
             }
@@ -2540,40 +2407,15 @@ impl SearchInfo {
             panic!("no NNUE net loaded — an NNUE net is required to evaluate; \
                     build with `make` to embed a net or pass `--nnue <file>`");
         };
-        // Material scaling: dampen eval in low-material endgames (SF/Stormphrax/
-        // Halogen pattern — non-pawn material only). Pawn-up endgames
-        // shouldn't get dampened toward zero; pawns retain decisive value at
-        // low non-pawn material counts.
-        // Weights and definition live in `phase_material` (shared with the
-        // phase-blended quiet pruning in negamax).
+        // Material scaling: dampen eval in low-material endgames (non-pawn
+        // material only). Weights and definition live in `phase_material`
+        // (shared with the phase-blended quiet pruning in negamax).
         let material = phase_material(board);
-        // `eval()` now returns the halfmove-INDEPENDENT score (material
-        // scaling only). 50-move scaling is applied at every consumption
-        // site (via `apply_halfmove_scale`) using the *current* halfmove.
-        //
-        // Rationale: TT stores the static eval and gets probed again at
-        // potentially very different halfmove values. If we scaled inside
-        // `eval()` the scaling factor would be frozen into the TT entry at
-        // write time, and re-probing the same position at a higher halfmove
-        // would use a stale scale. With aggressive scaling (our current
-        // formula) that bakes in gross errors and wipes out the correction —
-        // worth about -8 Elo. The fix is structural: keep TT storage
-        // halfmove-independent, and apply the scale freshly on read.
-        let mut final_score = score * (tp(&MAT_SCALE_BASE) + material) / 32 / 1024;
+        let mut final_score = score * (tp(&MAT_SCALE_BASE) + material) / 32768;
 
-        // Signed material balance in SEE units, white-positive. Shared by the
-        // saturation tiebreak below and the dispatch instrumentation.
-        let signed_material = {
-            let w = board.colors[WHITE as usize];
-            let b = board.colors[BLACK as usize];
-            let mut m = 0i32;
-            for pt in 0..5u8 {
-                let d = (board.pieces[pt as usize] & w).count_ones() as i32
-                    - (board.pieces[pt as usize] & b).count_ones() as i32;
-                m += crate::eval::see_value(pt) * d;
-            }
-            m
-        };
+        // Signed material balance in SEE units, white-positive (maintained
+        // incrementally on Board).
+        let signed_material = board.signed_material;
 
         // Saturation material tiebreak (issue #18).
         //
@@ -2635,6 +2477,139 @@ impl SearchInfo {
         }
 
         final_score
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_verify_nnue_state(state: &std::sync::atomic::AtomicU8) -> u8 {
+        let v = if std::env::var("CODA_VERIFY_NNUE").is_ok() { 2 } else { 1 };
+        state.store(v, Ordering::Relaxed);
+        v
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verify_nnue_eval_cold(
+        board: &Board,
+        net: &crate::nnue::NNUENet,
+        acc: &mut crate::nnue::NNUEAccumulator,
+        threat_stack: &crate::threat_accum::ThreatStack,
+        s: i32,
+        fused: bool,
+    ) -> i32 {
+        static VERIFY_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static VERIFY_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = VERIFY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let live: Vec<i16> = [acc.white(), acc.black()].concat();
+        acc.force_recompute(net, board);
+        if live[..] != [acc.white(), acc.black()].concat()[..] {
+            static ACC_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let m = ACC_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if m < 20 {
+                eprintln!("NNUE ACCUMULATOR MISMATCH n={} hash={:016x} fused={}", n, board.hash, fused);
+            }
+            if std::env::var("CODA_VERIFY_THREATS").as_deref() == Ok("panic") {
+                panic!("NNUE accumulator mismatch (CODA_VERIFY_THREATS=panic)");
+            }
+        }
+        let s2 = evaluate_nnue(board, net, acc, threat_stack);
+        if s != s2 {
+            let m = VERIFY_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if m < 20 {
+                eprintln!("NNUE MISMATCH n={} hash={:016x} incremental={} recomputed={} diff={}",
+                    n, board.hash, s, s2, s - s2);
+            }
+        }
+        if n == 9999 {
+            let mm = VERIFY_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("NNUE verify: {}/{} mismatches after 10000 evals", mm, n + 1);
+        }
+
+        if threat_stack.active && net.has_threats && !fused {
+            static THREAT_PANIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static THREAT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static THREAT_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let do_panic = *THREAT_PANIC.get_or_init(|| {
+                std::env::var("CODA_VERIFY_THREATS").as_deref() == Ok("panic")
+            });
+            let tn = THREAT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let h = net.hidden_size;
+            let occ = board.colors[0] | board.colors[1];
+            for pov in [WHITE, BLACK] {
+                let ksq = (board.pieces[KING as usize] & board.colors[pov as usize])
+                    .trailing_zeros();
+                let mirrored = (ksq % 8) >= 4;
+                let mut indices =
+                    [0usize; crate::threat_accum::MAX_ACTIVE_THREAT_FEATURES];
+                let mut ni = 0usize;
+                let mut overflow = false;
+                crate::threats::enumerate_threats(
+                    &board.pieces, &board.colors, &board.mailbox,
+                    occ, pov, mirrored,
+                    |idx| {
+                        if idx < net.num_threat_features {
+                            if ni < crate::threat_accum::MAX_ACTIVE_THREAT_FEATURES {
+                                indices[ni] = idx; ni += 1;
+                            } else { overflow = true; }
+                        }
+                    },
+                );
+                if threat_stack.pp_features > 0 {
+                    crate::pawn_pair::enumerate_pawn_pairs(
+                        board.pieces[PAWN as usize], &board.colors, pov, mirrored,
+                        |pp_idx| {
+                            if ni < crate::threat_accum::MAX_ACTIVE_THREAT_FEATURES {
+                                indices[ni] = net.num_threat_features + pp_idx; ni += 1;
+                            } else { overflow = true; }
+                        },
+                    );
+                }
+                let mut check = [0i16; crate::threat_accum::MAX_FT_SIZE];
+                crate::threats::add_weight_rows(
+                    &mut check[..h], &net.threat_weights, h, &indices[..ni]);
+                let live = threat_stack.values(pov);
+                if &check[..h] != live {
+                    let m = THREAT_MISMATCHES
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if m < 40 || do_panic {
+                        let mut nch = 0usize;
+                        let mut l1: i64 = 0;
+                        let mut firsts = String::new();
+                        for j in 0..h {
+                            let d = live[j] as i64 - check[j] as i64;
+                            if d != 0 {
+                                if nch < 8 {
+                                    firsts.push_str(&format!(
+                                        " ch{}:{}(live)vs{}(scratch)", j, live[j], check[j]));
+                                }
+                                nch += 1;
+                                l1 += d.abs();
+                            }
+                        }
+                        eprintln!(
+                            "THREAT MISMATCH n={} pov={} ply={} fen=\"{}\" hash={:016x} \
+                             diff_channels={} l1={} scratch_feats={}{} overflow={}{}",
+                            tn,
+                            if pov == WHITE { "W" } else { "B" },
+                            threat_stack.index(),
+                            board.to_fen(), board.hash,
+                            nch, l1, ni, firsts, overflow,
+                            if do_panic { " [panic mode]" } else { "" },
+                        );
+                    }
+                    if do_panic {
+                        panic!("THREAT MISMATCH (CODA_VERIFY_THREATS=panic): fen={}",
+                            board.to_fen());
+                    }
+                }
+            }
+            if tn == 9_999 || (tn > 0 && tn % 1_000_000 == 0) {
+                let mm = THREAT_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed);
+                eprintln!("THREAT verify: {}/{} mismatches after {} verified evals",
+                    mm, tn + 1, tn + 1);
+            }
+        }
+        s2
     }
 
     #[inline]
@@ -7491,7 +7466,13 @@ let singular_beta = tt_score_local - depth;
                 let m = (move_count as usize).min(63);
                 reduction = lmr_cap_reduction(d as i32, m as i32); // CENTI-PLY
 
-                if reduction >= LMR_SCALE {
+                // Apply the capture-LMR modifier battery whenever the table
+                // entry is populated (depth >= 3, move_count >= 3) instead of
+                // requiring base >= 1 ply: unlike quiet LMR, LMR_TABLE_CAP has
+                // no additive base, so gating on `>= LMR_SCALE` skipped
+                // capt_hist/victim/tt_alpha/cutoff_count modifiers for most
+                // (d=3..10, m=3..4) captures.
+                if reduction > 0 {
                     // Continuous capture history adjustment: `capt_hist /
                     // LMR_HIST_DIV_CAP`, mirroring quiet-LMR's `hist_score /
                     // LMR_HIST_DIV` (a common cross-engine shape). Must NOT be a step
@@ -7953,7 +7934,10 @@ let singular_beta = tt_score_local - depth;
 
         // Remember this thread's own root result (the move a T=1 search would
         // find in its root TT entry) for root ordering on the next search.
-        if ply == 0 && best_move != NO_MOVE && info.ply_state[0].excluded_move == NO_MOVE {
+        // Guard on best_score > alpha_orig so a root aspiration fail-low cannot
+        // let an LMR-reduced late move's shallower upper bound overwrite the
+        // proven PV move in slot #1 for the widened re-search.
+        if ply == 0 && best_move != NO_MOVE && best_score > alpha_orig && info.ply_state[0].excluded_move == NO_MOVE {
             info.root_prev_best = best_move;
         }
 
