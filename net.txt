@@ -1,1 +1,1 @@
-https://github.com/adamtwiss/coda/releases/download/v0.9-nets/net-F0069DCC.nnue
+https://github.com/adamtwiss/coda/releases/download/v0.9-nets/net-DBF38BC7.nnue
