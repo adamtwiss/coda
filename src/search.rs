@@ -2693,14 +2693,24 @@ fn tt_cutoff_child_disagrees(
     let child = info.tt.probe(board.hash);
     let child_halfmove = board.halfmove; // 50mr clock of the CHILD position
     board.unmake_move();
-    if !child.hit {
-        return false; // no child evidence -> trust the cutoff (SF behaviour)
+    if !child.hit || child.depth < depth - 1 {
+        return false; // no comparable-depth child evidence -> trust the cutoff
     }
     let child_score = score_from_tt(child.score, ply + 1, child_halfmove);
     if is_decisive(child_score) {
         return false; // skip mate-distance comparisons across plies
     }
-    (tt_score >= beta) != (-child_score >= beta)
+    // Only veto when the child's bound direction actually contradicts the
+    // parent cutoff:
+    // - parent fail-high (>= beta) is contradicted by child <= -parent < beta,
+    //   which requires child >= child_score (LOWER or EXACT, not UPPER).
+    // - parent fail-low (< beta) is contradicted by child >= -parent >= beta,
+    //   which requires child <= child_score (UPPER or EXACT, not LOWER).
+    if tt_score >= beta {
+        -child_score < beta && child.flag != TT_FLAG_UPPER
+    } else {
+        -child_score >= beta && child.flag != TT_FLAG_LOWER
+    }
 }
 
 /// Build a DirtyPiece for lazy NNUE accumulator update.
@@ -5994,11 +6004,9 @@ fn negamax(
                 // Cost: one board-only make/unmake + one probe, deep cutoffs
                 // only. Reuse the result for bounds collapse too, so a rejected
                 // direct cutoff cannot immediately return through that fallback.
-                let child_disagrees = !tt_cut_is_pv && bound_matches && halfmove_ok
-                    && tt_cutoff_child_disagrees(info, board, tt_move, tt_score, beta, depth, ply);
                 if !tt_cut_is_pv && (cut_node || !score_above_beta) && bound_matches
                     && halfmove_ok
-                    && !child_disagrees
+                    && !tt_cutoff_child_disagrees(info, board, tt_move, tt_score, beta, depth, ply)
                 {
                     info.stats.tt_cutoffs += 1;
                     if tt_cross_gen {

@@ -542,12 +542,17 @@ impl TT {
                 bucket.keys[special].store(new_key, Ordering::Release);
                 return;
             }
-            // Same key: replace unless the stored entry is much deeper, from
-            // the same generation, and the new one is not exact.
+            // Same key: protect main-search entries (slot_depth >= 0) from being
+            // overwritten by QS / eval-stub stores (depth < 0) within the current
+            // or previous search generation (age <= 1), so warm cross-move entries
+            // and shallow main entries keep their move, depth, and tt_pv bit.
             let slot_depth = unpack_depth(slot_data);
             let slot_gen = unpack_generation(slot_data);
+            let age = gen.wrapping_sub(slot_gen);
             let flag_is_exact = flag == TT_FLAG_EXACT;
-            if depth > slot_depth - 4 || gen != slot_gen || flag_is_exact {
+            let allow_replace = !(depth < 0 && slot_depth >= 0 && age <= 1)
+                && (depth > slot_depth - 4 || gen != slot_gen || flag_is_exact);
+            if allow_replace {
                 let effective_move = if best_move == NO_MOVE {
                     unpack_move(slot_data)
                 } else {
