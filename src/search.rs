@@ -6852,6 +6852,7 @@ fn negamax(
         // Check if capture BEFORE making the move
         let is_cap = board.is_capture(mv);
         let is_promo = is_promotion(mv);
+        let is_bad_cap = is_cap && picker.in_bad_captures();
 
         if skip_quiets && !is_cap && !is_promo {
             trace_gate!(info, board.hash, ply, mv, "skip_quiets", depth, move_count);
@@ -7439,6 +7440,22 @@ let singular_beta = tt_score_local - depth;
                     if captured_pt != NO_PIECE_TYPE {
                         let excess = (see_value(captured_pt) - see_value(PAWN)).max(0);
                         reduction -= excess * tp(&LMR_CAP_VICTIM_CENTI) / 100; // CONTINUOUS
+                    }
+
+                    // Stage-aware & node-context capture LMR modifiers (zero extra SEE):
+                    // bad captures (already SEE-rejected by MovePicker), expected cut-nodes,
+                    // and non-improving positions reduce more; sticky-PV nodes reduce less.
+                    if is_bad_cap {
+                        reduction += LMR_SCALE;
+                    }
+                    if cut_node {
+                        reduction += LMR_SCALE;
+                    }
+                    if !improving {
+                        reduction += LMR_SCALE / 2;
+                    }
+                    if tt_pv {
+                        reduction -= LMR_SCALE;
                     }
 
                     // Reduce less for captures that give check
