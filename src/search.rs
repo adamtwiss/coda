@@ -180,8 +180,10 @@ tunables!(
     // Futility margin: base + per-depth, compared against alpha at the
     // frontier. History adjusts the effective lmr_depth used here, so these
     // interact with the LMR history terms — retune the pair together.
-    (FUT_BASE, 88, 0, 200, 9.0, true),
-    (FUT_PER_DEPTH, 96, 40, 250, 10.5, true),
+    (FUT_BASE, 85, 0, 200, 9.0, true),
+    (FUT_PER_DEPTH, 95, 40, 250, 10.5, true),
+    // Main-history units per cp of quiet futility margin.
+    (FUT_HIST_DIV, 121, 32, 512, 16.0, false),
     // Strong-history exemption for quiet futility: a quiet whose main history
     // exceeds this is never futility-pruned. It was the hardcoded literal 12000
     // sitting inside the gate at search.rs while every other term around it was
@@ -197,7 +199,7 @@ tunables!(
     // the depth term so the margin never drops below FUT_BASE. Futility is
     // evaluated per move across the quiet tail; LMP still bulk-skips.
     (FUT_MC_PER_MOVE, 13, 0, 40, 2.0, true),
-    (SEE_QUIET_MULT, 18, 5, 80, 3.75, true),
+    (SEE_QUIET_MULT, 19, 5, 80, 3.75, true),
     // Endgame endpoint of SEE_QUIET_MULT (which is the middlegame endpoint),
     // blended on `phase_material` between PHASE_MAT_LO and PHASE_MAT_HI. Same
     // range and c_end as SEE_QUIET_MULT. Value 14 is from an SPSA run on an
@@ -372,14 +374,14 @@ tunables!(
     // Off when Ponder is enabled — see `reply_was_surprise`.
     // Bench-invariant (TM is never consulted at fixed depth).
     (TM_SURPRISE_STAB_STEPS_100, 100, 0, 300, 15.0, false),
-    (LMR_HIST_DIV, 25005, 2000, 100000, 4900.0, true),
+    (LMR_HIST_DIV, 25623, 2000, 100000, 4900.0, true),
     // Capture-LMR history divisor. Separate from the quiet divisor above:
     // capture history is single-source, so it needs a smaller divisor than
     // quiet history to produce an equivalent reduction magnitude. Both are
     // continuous (`R -= hist / DIV`), not stepped.
-    (LMR_HIST_DIV_CAP, 3364, 1000, 20000, 1500.0, true),
-    (LMR_C_QUIET, 191, 40, 300, 13.0, true),
-    (LMR_C_CAP, 257, 80, 350, 12.5, true),
+    (LMR_HIST_DIV_CAP, 3513, 1000, 20000, 1500.0, true),
+    (LMR_C_QUIET, 202, 40, 300, 13.0, true),
+    (LMR_C_CAP, 261, 80, 350, 12.5, true),
     // Capture-LMR victim relief, in centi-ply per pawn (100 SEE units) of
     // victim value ABOVE a pawn: `R -= (see_value(victim) - see_value(PAWN))
     // * VICTIM_CENTI / 100`. Pawn captures get nothing, so the term is purely
@@ -407,7 +409,7 @@ tunables!(
     (LMR_ALLNODE_BUMP_CENTI, 54, 0, 100, 8.0, true),
     // Cut-node LMR bump, in centi-ply. Cut nodes reduce by this amount
     // (plus a further ply with no TT move).
-    (LMR_CUTNODE_BUMP_CENTI, 243, 100, 500, 40.0, true),
+    (LMR_CUTNODE_BUMP_CENTI, 253, 100, 500, 40.0, true),
     // LMR correction terms — sub-ply, in centi-ply, needing the fractional
     // accumulator to express. Kept small because Coda's ln(d)·ln(m) base
     // already carries a move-count term. Ranges run to 0 so SPSA can kill
@@ -421,7 +423,7 @@ tunables!(
     // i.e. the same cp-per-ply exchange rate futility uses for its depth
     // margin. CAP bounds the term at one ply (LMR_SCALE) either way; its range
     // stops short of 0 so SPSA cannot silently disable the term.
-    (LMR_CHILD_EVAL_DIV, 97, 40, 400, 12.0, true),
+    (LMR_CHILD_EVAL_DIV, 95, 40, 400, 12.0, true),
     (LMR_CHILD_EVAL_CAP_CENTI, 101, 25, 200, 12.0, true),
     // Clock-keyed: LMR_TTALPHA_CENTI is the deep (root depth >= 17) value, the LTC walk #3709's 25; the
     // shallow value (root depth <= 14) is the STC walk #3701's 36 — see clock_blend.
@@ -454,7 +456,7 @@ tunables!(
     // Late move pruning: quiets searched before the cutoff, on the shape
     // `(BASE + d²·DEPTH) / (2 - improving)`. BASE dominates at shallow depth
     // and sets how many quiets survive at d=1.
-    (LMP_BASE_10X, 57, 10, 150, 20.0, true),
+    (LMP_BASE_10X, 55, 10, 150, 20.0, true),
     // Endgame endpoint of LMP_BASE_10X (the middlegame endpoint), blended on
     // `phase_material` via PHASE_MAT_LO/HI. The blend runs on the raw _10X
     // values and then takes the same rounding as `tp10`, so with END == mid
@@ -627,10 +629,12 @@ tunables!(
     //
     // TRIPLE extension is intentionally NOT part of this shape — it has been
     // tested for Coda's regime and the signal was not there.
-    (DEXT_MARGIN_PV, 170, 50, 400, 15.0, false),
+    // Singular margin below the TT score, in % of a cp per ply of depth.
+    (SE_MARGIN_PCT, 129, 25, 400, 20.0, false),
+    (DEXT_MARGIN_PV, 173, 50, 400, 15.0, false),
     (DEXT_MARGIN_QUIET, 17, 0, 100, 4.0, false),
     (DEXT_MARGIN_CORR, 17, 0, 64, 3.0, true),
-    (DEXT_MARGIN_BASE, 29, -50, 150, 6.0, true),
+    (DEXT_MARGIN_BASE, 34, -50, 150, 6.0, true),
     // Non-core: near-inert in warm-TT games (dead-knob audit 2026-09-24).
     // The cap binds on 0.02-0.15% of double-extension decisions. It is a
     // safety valve against extension runaway; keep the value, don't tune it.
@@ -731,14 +735,26 @@ tunables!(
     // before alpha is raised). Default 10 = +1.0 ply (LMR_SCALE centi-ply) per
     // prior alpha-raise.
     (LMR_ALPHA_RAISE_10X, 10, 0, 40, 5.0, false),
-    (FUT_THREATS_MARGIN, 35, 0, 200, 10.0, true),
+    // One-ply steps of the quiet LMR battery, in centi-ply. Each was a literal
+    // LMR_SCALE, so no tune could rebalance them against the table, the history
+    // term or quiet futility. Tuned jointly from one ply each; 0 disables a step.
+    // PV implies tt_pv, so a PV node gets both of those reliefs.
+    (LMR_PV_CENTI, 76, 0, 300, 20.0, false),
+    (LMR_NO_TT_CENTI, 82, 0, 300, 20.0, false),
+    (LMR_IMPROVING_CENTI, 114, 0, 300, 20.0, false),
+    (LMR_TT_NOISY_CENTI, 95, 0, 300, 20.0, false),
+    (LMR_FEW_PIECES_CENTI, 85, 0, 300, 20.0, false),
+    (LMR_PAWN_ATTACKED_CENTI, 110, 0, 300, 20.0, false),
+    (LMR_CHECK_CENTI, 83, 0, 300, 20.0, false),
+    (LMR_TTPV_CENTI, 85, 0, 300, 20.0, false),
+    (FUT_THREATS_MARGIN, 37, 0, 200, 10.0, true),
     // Learned eval change of quiet moves (`History::eval_gain`). Futility
     // counts this percentage of the expected change; ordering adds this many
     // history units per cp. Both run to 0 so SPSA can disable either use.
     // Ordering seed: over the bench, scored quiets spread by 88 cp in this
     // table and by ~2650 units in main history, so 30 weighs the two equally.
     // Futility seed: neutral, half of the expected change.
-    (FUT_GAIN_PCT, 50, 0, 200, 12.0, false),
+    (FUT_GAIN_PCT, 52, 0, 200, 12.0, false),
     (QUIET_GAIN_MULT, 30, 0, 200, 10.0, false),
     // Continuation-history weight in quiet move ordering. Range runs to 0 so
     // SPSA can disable the term entirely rather than pinning at a floor.
@@ -6922,7 +6938,7 @@ fn negamax(
                         && lmr_d <= tp(&FUT_LMR_DEPTH)
                     {
                         let main_hist = info.history.main_score(from, to, enemy_attacks);
-                        let hist_adj = main_hist / 128;
+                        let hist_adj = main_hist / tp(&FUT_HIST_DIV);
                         let threats_adj = any_threat_count * tp(&FUT_THREATS_MARGIN);
                         let mc_adj = (move_count * tp(&FUT_MC_PER_MOVE)).min(lmr_d * tp(&FUT_PER_DEPTH));
                         let gain_adj = info.history.eval_gain[go_piece(board.piece_at(from))][to as usize] as i32
@@ -6997,7 +7013,7 @@ fn negamax(
 
             // Skip SE for mate scores (margin comparison meaningless)
             if !is_decisive(tt_score_local) {
-let singular_beta = tt_score_local - depth;
+let singular_beta = tt_score_local - depth * tp(&SE_MARGIN_PCT) / 100;
                 let singular_depth = (depth - 1) / 2;
 
                 info.ply_state[ply_u].excluded_move = tt_move;
@@ -7276,7 +7292,7 @@ let singular_beta = tt_score_local - depth;
             if reduction >= LMR_SCALE {
                 // Reduce less at PV nodes where accuracy matters most
                 if beta - alpha > 1 {
-                    reduction -= LMR_SCALE;
+                    reduction -= tp(&LMR_PV_CENTI);
                 }
 
                 // Reduce more at expected cut nodes. A flat +1 at every non-PV
@@ -7294,21 +7310,21 @@ let singular_beta = tt_score_local - depth;
                     let mut c = 0i32;
                     if !is_pv {
                         c += if cut_node {
-                            tp(&LMR_CUTNODE_BUMP_CENTI) + ((tt_move == NO_MOVE) as i32) * LMR_SCALE
+                            tp(&LMR_CUTNODE_BUMP_CENTI) + ((tt_move == NO_MOVE) as i32) * tp(&LMR_NO_TT_CENTI)
                         } else {
                             tp(&LMR_ALLNODE_BUMP_CENTI)
                         };
                     }
-                    if improving { c -= LMR_SCALE; }
+                    if improving { c -= tp(&LMR_IMPROVING_CENTI); }
                     if in_check { c -= LMR_SCALE; }
-                    if tt_move_noisy { c += LMR_SCALE; }
+                    if tt_move_noisy { c += tp(&LMR_TT_NOISY_CENTI); }
                     let opp_non_pawn = board.colors[board.side_to_move as usize]
                         & !(board.pieces[PAWN as usize] | board.pieces[KING as usize]);
                     let b1 = opp_non_pawn & opp_non_pawn.wrapping_sub(1);
                     if (b1 & b1.wrapping_sub(1)) == 0 {
-                        c += LMR_SCALE;
+                        c += tp(&LMR_FEW_PIECES_CENTI);
                     }
-                    if tt_pv { c -= LMR_SCALE; }
+                    if tt_pv { c -= tp(&LMR_TTPV_CENTI); }
                     if scaled_eval > -INFINITY {
                         let complexity = (static_eval - scaled_eval).abs();
                         c -= complexity * LMR_SCALE / tp(&LMR_COMPLEXITY_DIV);
@@ -7325,12 +7341,12 @@ let singular_beta = tt_score_local - depth;
 
                 // Reduce less when moving a piece away from a pawn-attacked square.
                 if enemy_pawn_attacks & (1u64 << from) != 0 {
-                    reduction -= LMR_SCALE;
+                    reduction -= tp(&LMR_PAWN_ATTACKED_CENTI);
                 }
 
                 // Reduce less when move gives check.
                 if gives_check {
-                    reduction -= LMR_SCALE;
+                    reduction -= tp(&LMR_CHECK_CENTI);
                 }
 
                 // LMR correction: TT bound already below alpha.
