@@ -9967,8 +9967,8 @@ mod tests {
             let mut ts = ThreatStack::new(h);
             ts.active = net.has_threats;
             if ts.active {
-                ts.refresh(&net.threat_weights, net.num_threat_features, &b, crate::types::WHITE);
-                ts.refresh(&net.threat_weights, net.num_threat_features, &b, crate::types::BLACK);
+                // Not a bare `refresh`, which knows nothing of the net's pawn-pair rows.
+                ts.ensure_computed(&net.threat_weights, net.num_threat_features, net.num_pawn_pair_features, &b);
             }
             crate::eval::evaluate_nnue(&b, net, &mut acc, &ts)
         }
@@ -10037,9 +10037,10 @@ mod tests {
     }
 
     /// Turn a one-block net into a queen-split one: append a queenless PSQ
-    /// block whose rows are all different from the first block's.
+    /// block whose rows are all different from the first block's. A net trained
+    /// with the split is left alone.
     fn add_queenless_block(net: &mut NNUENet) {
-        assert_eq!(net.queenless_block, 0);
+        if net.queenless_block != 0 { return; }
         let len = net.input_weights.len();
         let h = net.hidden_size;
         let mut both: AlignedVec<i16> = AlignedVec::zeros(2 * len);
