@@ -1241,6 +1241,7 @@ pub struct PlyState {
     pub eval_hint_hash: u64,
     pub eval_hint_val: i32,
     pub static_eval: i32,
+    pub scaled_eval: i32,
     pub reduction: i32,
     pub double_ext_count: i32,
     pub cutoff_count: i32,
@@ -1258,6 +1259,7 @@ impl PlyState {
         eval_hint_hash: 0,
         eval_hint_val: 0,
         static_eval: 0,
+        scaled_eval: 0,
         reduction: 0,
         double_ext_count: 0,
         cutoff_count: 0,
@@ -2693,14 +2695,24 @@ fn tt_cutoff_child_disagrees(
     let child = info.tt.probe(board.hash);
     let child_halfmove = board.halfmove; // 50mr clock of the CHILD position
     board.unmake_move();
-    if !child.hit {
-        return false; // no child evidence -> trust the cutoff (SF behaviour)
+    if !child.hit || child.depth < depth - 1 {
+        return false; // no comparable-depth child evidence -> trust the cutoff
     }
     let child_score = score_from_tt(child.score, ply + 1, child_halfmove);
     if is_decisive(child_score) {
         return false; // skip mate-distance comparisons across plies
     }
-    (tt_score >= beta) != (-child_score >= beta)
+    // Only veto when the child's bound direction actually contradicts the
+    // parent cutoff:
+    // - parent fail-high (>= beta) is contradicted by child <= -parent < beta,
+    //   which requires child >= child_score (LOWER or EXACT, not UPPER).
+    // - parent fail-low (< beta) is contradicted by child >= -parent >= beta,
+    //   which requires child <= child_score (UPPER or EXACT, not LOWER).
+    if tt_score >= beta {
+        -child_score < beta && child.flag != TT_FLAG_UPPER
+    } else {
+        -child_score >= beta && child.flag != TT_FLAG_LOWER
+    }
 }
 
 /// Build a DirtyPiece for lazy NNUE accumulator update.
@@ -5882,19 +5894,29 @@ fn negamax(
         }
     }
 
-    // Cuckoo cycle detection: proactive repetition avoidance (Stockfish/Berserk)
-    // If we're losing (alpha < 0) and a repetition can be forced, raise alpha to draw score.
-    if ply > 0 && alpha < 0 && FEAT_CUCKOO.load(Ordering::Relaxed) && crate::cuckoo::has_game_cycle(board, ply) {
+    let excluded = info.ply_state[ply_u].excluded_move;
+
+    // Cuckoo cycle detection: proactive repetition avoidance.
+    // Skip during excluded-move verification so the excluded move itself
+    // cannot satisfy the cycle check and turn a sole saving move into a
+    // false multi-cut or negative extension.
+    if ply > 0 && alpha < 0 && excluded == NO_MOVE && FEAT_CUCKOO.load(Ordering::Relaxed) && crate::cuckoo::has_game_cycle(board, ply) {
         alpha = 0;
         if alpha >= beta {
             return alpha;
         }
     }
 
-    // Probe transposition table
+    // Probe transposition table (skipped during excluded-move verification,
+    // which cannot take TT cutoffs and must not inherit the excluded move as
+    // a phantom tt_move / tt_move_noisy).
     let mut tt_move = NO_MOVE;
     let alpha_orig = alpha;
-    let tt_entry = info.tt.probe(board.hash);
+    let tt_entry = if excluded == NO_MOVE {
+        info.tt.probe(board.hash)
+    } else {
+        crate::tt::TTEntry::miss()
+    };
     let tt_hit = tt_entry.hit;
 
     // Prefetch the five correction-history rows corrected_eval will read
@@ -5904,27 +5926,30 @@ fn negamax(
     // All indices derive from board state available right now. Wasted on
     // TT-cutoff / in-check exits — measured +0.5% median cycles, 63/100
     // positive pairs, sign-test p=0.006 (same-binary toggle protocol).
-    prefetch_corr_rows(info, board, ply_u);
+    if excluded == NO_MOVE || ply == 0 {
+        prefetch_corr_rows(info, board, ply_u);
+    }
     let tt_cur_gen = info.tt.current_generation();
     let tt_cross_gen = tt_hit && tt_entry.generation != tt_cur_gen;
-    info.stats.tt_probes += 1;
-    if tt_hit {
-        info.stats.tt_hits += 1;
-        if tt_cross_gen {
-            info.stats.tt_cross_gen_hits += 1;
+    if excluded == NO_MOVE {
+        info.stats.tt_probes += 1;
+        if tt_hit {
+            info.stats.tt_hits += 1;
+            if tt_cross_gen {
+                info.stats.tt_cross_gen_hits += 1;
+            }
         }
     }
 
     // Sticky PV flag: once a position is searched as PV, it stays PV in the TT.
     // Used to reduce LMR for moves that lead to historically important positions.
-    let tt_pv = is_pv || (tt_hit && tt_entry.tt_pv);
-    // Do not let a same-ply exclusion search (singular verification) overwrite
-    // the outer node's PV marker: it re-enters this ply non-PV with no TT hit,
-    // would write `false` here, and the outer node's real children then inherit
-    // a false PV context for their fail-low stores (Zeus, tb-state audit
-    // 2026-09-12). The marker belongs to the outer node; the excluded search
-    // reads it and leaves it alone.
-    if info.ply_state[ply_u].excluded_move == NO_MOVE {
+    // During excluded-move verification, inherit the outer node's tt_pv marker.
+    let tt_pv = if excluded == NO_MOVE {
+        is_pv || (tt_hit && tt_entry.tt_pv)
+    } else {
+        info.ply_state[ply_u].tt_pv
+    };
+    if excluded == NO_MOVE {
         info.ply_state[ply_u].tt_pv = tt_pv;
     }
 
@@ -5994,11 +6019,9 @@ fn negamax(
                 // Cost: one board-only make/unmake + one probe, deep cutoffs
                 // only. Reuse the result for bounds collapse too, so a rejected
                 // direct cutoff cannot immediately return through that fallback.
-                let child_disagrees = !tt_cut_is_pv && bound_matches && halfmove_ok
-                    && tt_cutoff_child_disagrees(info, board, tt_move, tt_score, beta, depth, ply);
                 if !tt_cut_is_pv && (cut_node || !score_above_beta) && bound_matches
                     && halfmove_ok
-                    && !child_disagrees
+                    && !tt_cutoff_child_disagrees(info, board, tt_move, tt_score, beta, depth, ply)
                 {
                     info.stats.tt_cutoffs += 1;
                     if tt_cross_gen {
@@ -6100,52 +6123,29 @@ fn negamax(
     let mut improving = false;
     let mut tt_static_eval_hit = false;
     if !in_check {
-        // Consumer threshold matches pack_data's static_eval clamp range
-        // (-4095..4095). Stores that pass -INFINITY (in-check positions
-        // where eval is undefined) get clamped to -4095; we reject that
-        // value here and recompute. This is a SENTINEL test, not a range
-        // check, which is why it is one-sided: nothing ever writes a
-        // positive sentinel. (The +4095 rail needs ~41 pawns of raw eval,
-        // about four spare queens — constructible, never played. Thor,
-        // NNUE audit 47ec0b3: 11.0M TT static-eval uses, zero differing
-        // from a fresh eval.) The legitimate-eval-at-exactly-(-4095)
-        // false positive case (~-40 pawns) is rare enough that re-eval
-        // is harmless.
-        if FEAT_TT_STATIC_EVAL.load(Ordering::Relaxed) && tt_hit && tt_entry.static_eval > -4095 {
-            raw_eval = tt_entry.static_eval;
-            info.stats_tt_static_eval_hits += 1;
-            tt_static_eval_hit = true;
+        if excluded != NO_MOVE && ply > 0 && ply_u < MAX_PLY {
+            // Same position and ply as the outer node: reuse its already-computed
+            // static and scaled evaluations without repeating NNUE or corrhist.
+            static_eval = info.ply_state[ply_u].static_eval;
+            scaled_eval = info.ply_state[ply_u].scaled_eval;
         } else {
-            raw_eval = raw_eval_for_node(info, board, ply_u);
-            // Eval-only TT writeback: when we paid for an NNUE eval AND
-            // there's no existing TT entry, seed the TT with static_eval
-            // so later visits of this position (from different move
-            // orders or ID re-searches) skip the NNUE call.
-            //
-            // Phase-2 NPS lever: reduces
-            // evals/node (Coda 0.677).
-            //
-            // Safety:
-            //   - Gated on `!tt_hit` so we never overwrite a real entry
-            //     with a shallow stub.
-            //   - depth=-2 means `tt_depth >= depth` is false for any
-            //     real search depth, so this entry never triggers TT
-            //     cutoffs or alpha/beta window narrowing.
-            //   - flag=TT_FLAG_UPPER + score=-INFINITY makes any
-            //     score read trivially rejected.
-            //   - tt_move=NO_MOVE preserves IIR behaviour at this
-            //     position on later visits.
-            //   - tt_pv carries current node's is_pv context so PV
-            //     propagation is correct on re-visit.
-            if !tt_hit && FEAT_TT_STORE.load(Ordering::Relaxed) {
-                info.tt.store(board.hash, -2, -INFINITY, TT_FLAG_UPPER, NO_MOVE, raw_eval, is_pv);
+            if FEAT_TT_STATIC_EVAL.load(Ordering::Relaxed) && tt_hit && tt_entry.static_eval > -4095 {
+                raw_eval = tt_entry.static_eval;
+                info.stats_tt_static_eval_hits += 1;
+                tt_static_eval_hit = true;
+            } else {
+                raw_eval = raw_eval_for_node(info, board, ply_u);
+                if excluded == NO_MOVE && !tt_hit && FEAT_TT_STORE.load(Ordering::Relaxed) {
+                    info.tt.store(board.hash, -2, -INFINITY, TT_FLAG_UPPER, NO_MOVE, raw_eval, is_pv);
+                }
             }
-        }
-        scaled_eval = apply_halfmove_scale(raw_eval, board.halfmove);
-        // Apply correction history to the halfmove-scaled value
-        static_eval = if FEAT_CORRECTION.load(Ordering::Relaxed) { corrected_eval(info, board, scaled_eval, ply_u) } else { scaled_eval };
-        if ply_u < MAX_PLY {
-            info.ply_state[ply_u].static_eval = static_eval;
+            scaled_eval = apply_halfmove_scale(raw_eval, board.halfmove);
+            // Apply correction history to the halfmove-scaled value
+            static_eval = if FEAT_CORRECTION.load(Ordering::Relaxed) { corrected_eval(info, board, scaled_eval, ply_u) } else { scaled_eval };
+            if ply_u < MAX_PLY {
+                info.ply_state[ply_u].static_eval = static_eval;
+                info.ply_state[ply_u].scaled_eval = scaled_eval;
+            }
         }
         // Teach the eval-gain table what the quiet move that led here did to
         // its mover's static eval. Skipped on a singular verification search,
@@ -6202,9 +6202,15 @@ fn negamax(
 
     // Hindsight reduction: when parent was LMR-reduced and both sides
     // think the position is quiet, reduce depth further.
-    // Gate on prior_reduction: require the parent to have been cut by at
-    // least 2 plies, so a marginal 1-ply reduction cannot license a second one.
-    let prior_reduction = if ply_u >= 1 { info.ply_state[ply_u - 1].reduction } else { 0 };
+    // Consume prior_reduction once so same-ply verification searches (SE/NMP)
+    // do not apply hindsight a second time to their reduced verification depth.
+    let prior_reduction = if ply_u >= 1 {
+        let r = info.ply_state[ply_u - 1].reduction;
+        info.ply_state[ply_u - 1].reduction = 0;
+        r
+    } else {
+        0
+    };
     if !in_check && ply >= 1 && depth >= tp10(&HINDSIGHT_MIN_DEPTH_10X) && ply_u >= 1
         && prior_reduction >= 2
         && info.ply_state[ply_u - 1].static_eval > -(MATE_IN_MAX_PLY)
@@ -6523,7 +6529,7 @@ fn negamax(
     // IIR: moved after NMP so null search uses full depth, not IIR-reduced depth.
     // All 6 reference engines run NMP at full depth; IIR only applies to the
     // moves loop. Running IIR first silently reduces null depth by 1 at cut nodes.
-    if depth >= tp10(&IIR_MIN_DEPTH_10X) && tt_move == NO_MOVE && !in_check && (is_pv || cut_node) && FEAT_IIR.load(Ordering::Relaxed) {
+    if depth >= tp10(&IIR_MIN_DEPTH_10X) && tt_move == NO_MOVE && excluded == NO_MOVE && !in_check && (is_pv || cut_node) && FEAT_IIR.load(Ordering::Relaxed) {
         depth -= 1;
     }
 
@@ -7046,10 +7052,14 @@ let singular_beta = tt_score_local - depth;
                     // explores the equilibrium where pruning compensates.
                     let is_tt_quiet = !is_cap && !is_promo;
                     let corr_abs = correction_value(info, board, ply_u).abs();
-                    let dext_margin = tp(&DEXT_MARGIN_PV) * is_pv as i32
+                    // Keep a positive floor so large |corrhist| on non-PV quiet
+                    // TT moves cannot drive dext_margin <= 0 and trigger
+                    // unconditional double extensions.
+                    let dext_margin = (tp(&DEXT_MARGIN_PV) * is_pv as i32
                                     - tp(&DEXT_MARGIN_QUIET) * is_tt_quiet as i32
                                     - tp(&DEXT_MARGIN_CORR) * corr_abs / 128
-                                    + tp(&DEXT_MARGIN_BASE);
+                                    + tp(&DEXT_MARGIN_BASE))
+                                    .max(4);
 
                     singular_extension = 1;
                     info.stats.singular_ext += 1;
