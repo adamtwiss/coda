@@ -1321,6 +1321,11 @@ pub struct SearchLimits {
     /// earlier ponder hits saved against their planned budget. Always 0
     /// without pondering. See `PONDER_BANK_SPREAD` in uci.rs.
     pub tm_credit_ms: u64,
+    /// Measured per-move clock latency (ms): what the GUI's clock charged us
+    /// beyond our own think time on recent moves (network, the bot client,
+    /// server processing). 0 = unmeasured. Set by the UCI loop; see
+    /// `NO_INC_LATENCY_MOVES`.
+    pub move_latency_ms: u64,
 }
 
 impl Default for SearchLimits {
@@ -1345,6 +1350,7 @@ impl SearchLimits {
             min_think_ms: 0,
             abs_clock: 0,
             tm_credit_ms: 0,
+            move_latency_ms: 0,
         }
     }
 }
@@ -3386,7 +3392,7 @@ pub(crate) fn helper_run(
     let placeholder = SearchLimits {
         depth: max_depth, fixed_depth: true, movetime: 0, wtime: 0, btime: 0, winc: 0, binc: 0,
         movestogo: 0, nodes: 0, infinite: false, movetime_floor: 0,
-        min_think_ms: 0, abs_clock: 0, tm_credit_ms: 0,
+        min_think_ms: 0, abs_clock: 0, tm_credit_ms: 0, move_latency_ms: 0,
     };
     let mv = search_helper(board, info, &placeholder, thread_id);
     let ponder = if info.pv_len[0] >= 2 { info.pv_table[0][1] } else { NO_MOVE };
@@ -3511,12 +3517,27 @@ pub fn compute_tm_budgets(
     opp_time: u64,
 ) -> (u64, u64, u64, u64) {
     compute_tm_budgets_credited(our_time, our_inc, movestogo, overhead, fullmove,
-                                ponder_on, opp_time, 0)
+                                ponder_on, opp_time, 0, 0)
 }
 
+/// How many further moves of measured per-move latency the no-increment
+/// pacing keeps in hand (see `compute_tm_budgets_credited`). Sized from
+/// coda_bot's own 30+0 time forfeits (lichess, 2026-12-31): the clock fell to
+/// a third around move 45 and the games ran another 50-75 moves, each costing
+/// ~45 ms beyond the search. 60 moves of latency kept in hand outlasts that
+/// at the measured latency in a replay of the budget arithmetic, where
+/// the current pacing flags near move 100. At 3 ms latency (local GUI) it
+/// is a 0.2 s reserve.
+///
+/// Plain const, deliberately NOT in `tunables!`: OB measures almost no
+/// latency, so SPSA would see a dead knob.
+const NO_INC_LATENCY_MOVES: u64 = 60;
+
 /// `compute_tm_budgets` plus `credit_ms` added to the optimum before the hard
-/// clamp: the ponder-bank payout (`SearchLimits::tm_credit_ms`). With a zero
-/// credit the result is identical to `compute_tm_budgets`.
+/// clamp: the ponder-bank payout (`SearchLimits::tm_credit_ms`), and
+/// `latency_ms`, the measured per-move clock latency
+/// (`SearchLimits::move_latency_ms`). With both zero the result is identical
+/// to `compute_tm_budgets`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_tm_budgets_credited(
     our_time: u64,
@@ -3527,6 +3548,7 @@ pub fn compute_tm_budgets_credited(
     ponder_on: bool,
     opp_time: u64,
     credit_ms: u64,
+    latency_ms: u64,
 ) -> (u64, u64, u64, u64) {
     // TM windows: opt/hard/max model with a multiplicative factor product —
     // the structure common to modern engines (SF, Obsidian, Hobbes and
@@ -3613,11 +3635,16 @@ pub fn compute_tm_budgets_credited(
     };
 
     // No-increment pacing never touches the last NO_INC_RESERVE_MS of the
-    // clock (at most half of it), so per-move latency in a very long game
-    // cannot drain it.
+    // clock (at most half of it). That alone does not survive a long game:
+    // every move also costs a fixed latency on the GUI's clock, which no
+    // search can avoid, and below a few seconds the latency of the remaining
+    // moves is larger than the reserve. So pacing also leaves out the measured
+    // latency of NO_INC_LATENCY_MOVES further moves; once the clock is below
+    // that, every move gets the minimum budget and costs only its latency.
     let paced_time = if no_inc_sd {
         let reserve = (tp(&NO_INC_RESERVE_MS).max(0) as u64).min(time_left / 2);
-        (time_left - reserve).max(1)
+        let latency_reserve = latency_ms.saturating_mul(NO_INC_LATENCY_MOVES);
+        time_left.saturating_sub(reserve).saturating_sub(latency_reserve).max(1)
     } else {
         time_left
     };
@@ -4537,7 +4564,7 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
         let (soft, hard, max_time, soft_floor) =
             compute_tm_budgets_credited(our_time, our_inc, limits.movestogo, info.move_overhead,
                                         board.fullmove, ponder_enabled(), opp_time,
-                                        limits.tm_credit_ms);
+                                        limits.tm_credit_ms, limits.move_latency_ms);
         info.soft_limit = soft;
         info.hard_limit = hard;
         info.tm_max_time = max_time;
@@ -9609,6 +9636,7 @@ mod tests {
             min_think_ms: 0,
             abs_clock: 0,
             tm_credit_ms: 0,
+            move_latency_ms: 0,
         };
 
         search(&mut board, &mut info, &limits);
@@ -9667,6 +9695,7 @@ mod tests {
             min_think_ms: 0,
             abs_clock: 0,
             tm_credit_ms: 0,
+            move_latency_ms: 0,
         };
 
         search(&mut board, &mut info, &limits);
@@ -10091,6 +10120,51 @@ mod tests {
     fn no_increment_long_game_never_flags() {
         let clk = simulate_clock(60_000, 0, 200, 15);
         assert!(clk.iter().all(|&c| c > 0), "1+0 clock ran out: last {:?}", &clk[200..]);
+    }
+
+    /// coda_bot's 30+0 time forfeits (lichess 2026-12-31): drawn games of
+    /// 95-118 moves against an opponent that moves instantly, with ~45 ms of
+    /// clock lost per move beyond the search. Spending exactly opt, with the
+    /// ponder bump, and that latency known to the budget, 180 moves must not
+    /// flag; without it the same game runs out.
+    #[test]
+    fn no_increment_bullet_survives_measured_latency() {
+        let play = |known_latency: u64| -> Option<u16> {
+            let mut clock: u64 = 30_000;
+            for fm in 1..=180u16 {
+                let (opt, _, _, _) = compute_tm_budgets_credited(
+                    clock, 0, 0, 100, fm, true, 0, 0, known_latency);
+                clock = clock.saturating_sub(opt + 45);
+                if clock == 0 {
+                    return Some(fm);
+                }
+            }
+            None
+        };
+        assert_eq!(play(45), None, "30+0 flagged with the latency measured");
+        assert!(play(0).is_some(), "expected the unmeasured budget to flag");
+    }
+
+    /// The latency reserve is no-increment only, and zero latency leaves
+    /// every budget exactly as before.
+    #[test]
+    fn latency_reserve_scope() {
+        for (t, inc, mtg, fm) in [
+            (30_000u64, 0u64, 0u32, 40u16),
+            (180_000, 0, 0, 20),
+            (60_000, 600, 0, 30),
+            (60_000, 0, 40, 15),
+        ] {
+            let base = compute_tm_budgets(t, inc, mtg, 100, fm, false, 0);
+            assert_eq!(compute_tm_budgets_credited(t, inc, mtg, 100, fm, false, 0, 0, 0), base);
+            let with = compute_tm_budgets_credited(t, inc, mtg, 100, fm, false, 0, 0, 45);
+            if inc == 0 && mtg == 0 {
+                assert!(with.0 < base.0, "no-inc opt must shrink: {:?} vs {:?}", with, base);
+                assert_eq!((with.1, with.2), (base.1, base.2), "hard/max unchanged");
+            } else {
+                assert_eq!(with, base, "inc / movestogo budgets must not change");
+            }
+        }
     }
 
 
