@@ -151,6 +151,9 @@ Production arch is **v9** (FT + threats → hidden layers). Inference also suppo
 legacy v5 (direct FT→output) and v7 (FT→hidden→output) for retired nets. The
 production net is referenced by `net.txt`.
 - HalfKA: 16 king buckets × 12 piece types × 64 squares = 12288 inputs.
+  Queen-split nets (v11 header, `arch_flags2` bit 5) carry these twice: one block while
+  any queen is on the board, one once both are gone; crossing over recomputes both
+  perspectives.
   Quantization QA=255 (accumulator), QB=64 (output weights).
 - **Lazy accumulator** (materialize on demand — saves work for pruned nodes),
   **Finny table** (per-perspective per-bucket cache, diffs on king-bucket change),

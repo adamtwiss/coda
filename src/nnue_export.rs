@@ -49,6 +49,10 @@ pub fn nnue_to_bullet_checkpoint(
 
     println!("Loaded .nnue: FT size = {}, SCReLU = {}, pairwise = {}", h, net.use_screlu, net.use_pairwise);
 
+    if net.queenless_block != 0 {
+        return Err("queen-split nets are not supported by the checkpoint export".into());
+    }
+
     // Dequantise FT weights: int16 at scale QA=255 → float32
     let qa = 255.0f32;
     let l0w: Vec<f32> = net.input_weights.iter().map(|&w| w as f32 / qa).collect();
