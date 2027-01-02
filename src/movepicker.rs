@@ -146,14 +146,16 @@ impl History {
     /// Learn from a quiet move that changed the mover's static eval by `gain`
     /// cp. The clamp keeps one tactical swing from dominating the mean and
     /// keeps every entry inside i16 (|deviation| <= 800 cp = 12800 units).
+    /// Returns how much better than the average quiet this one did, in cp.
     #[inline]
-    pub fn update_eval_gain(&mut self, piece: usize, to: u8, gain: i32) {
+    pub fn update_eval_gain(&mut self, piece: usize, to: u8, gain: i32) -> i32 {
         let gain = gain.clamp(-400, 400);
         let deviation = gain - (self.eval_gain_mean >> 10);
         self.eval_gain_mean += deviation;
         let entry = &mut self.eval_gain[piece][to as usize];
         let v = *entry as i32;
         *entry = (v + (deviation * 16 - v) / 8) as i16;
+        deviation
     }
 
     /// Age all history tables by multiplying by factor/divisor (e.g. 4/5 = 0.80).

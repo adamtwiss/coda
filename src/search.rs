@@ -184,6 +184,9 @@ tunables!(
     (FUT_PER_DEPTH, 93, 40, 250, 10.5, true),
     // Main-history units per cp of quiet futility margin.
     (FUT_HIST_DIV, 121, 32, 512, 16.0, false),
+    // History units per cp of static-eval change that a quiet move teaches main
+    // and pawn history. 0 disables it.
+    (HIST_EVAL_MULT, 4, 0, 32, 1.5, false),
     // Strong-history exemption for quiet futility: a quiet whose main history
     // exceeds this is never futility-pruned. It was the hardcoded literal 12000
     // sitting inside the gate at search.rs while every other term around it was
@@ -1251,6 +1254,9 @@ pub struct PlyState {
     pub moved_piece: u8, // Piece 0..11, NO_PIECE (12) = none/null
     pub moved_to: u8,
     pub tt_pv: bool,
+    /// Enemy attacks at this node, so the child can address the main-history
+    /// entry of the move that led to it.
+    pub enemy_attacks: Bitboard,
 }
 
 const _: () = assert!(std::mem::size_of::<PlyState>() == 64);
@@ -1268,6 +1274,7 @@ impl PlyState {
         moved_piece: NO_PIECE,
         moved_to: 0,
         tt_pv: false,
+        enemy_attacks: 0,
     };
 }
 
@@ -6190,18 +6197,26 @@ fn negamax(
         if ply_u < MAX_PLY {
             info.ply_state[ply_u].static_eval = static_eval;
         }
-        // Teach the eval-gain table what the quiet move that led here did to
-        // its mover's static eval. Skipped on a singular verification search,
-        // which revisits a node that has already been counted.
+        // Teach the eval-gain table, and main and pawn history, what the quiet
+        // move that led here did to its mover's static eval. Cutoffs rate few
+        // of the moves at the bad end of the histories; every quiet that gets
+        // searched has an eval change. Skipped on a singular verification
+        // search, which revisits a node that has already been counted.
         if ply_u >= 1 && ply_u < MAX_PLY
             && info.ply_state[ply_u].excluded_move == NO_MOVE
             && info.ply_state[ply_u - 1].static_eval > -INFINITY
         {
             if let Some(undo) = board.undo_stack.last() {
                 if undo.mv != NO_MOVE && undo.captured == NO_PIECE_TYPE && move_flags(undo.mv) == FLAG_NONE {
-                    let to = move_to(undo.mv);
+                    let (from, to) = (move_from(undo.mv), move_to(undo.mv));
+                    let gp = go_piece(board.piece_at(to));
                     let gain = -static_eval - info.ply_state[ply_u - 1].static_eval;
-                    info.history.update_eval_gain(go_piece(board.piece_at(to)), to, gain);
+                    let deviation = info.history.update_eval_gain(gp, to, gain);
+                    let bonus = deviation * tp(&HIST_EVAL_MULT);
+                    let parent_threats = info.ply_state[ply_u - 1].enemy_attacks;
+                    let parent_ph_idx = (undo.pawn_hash as usize) & (PAWN_HIST_SIZE - 1);
+                    History::update_history(info.history.main_entry(from, to, parent_threats), bonus);
+                    History::update_history(&mut info.pawn_hist[parent_ph_idx][gp][to as usize], bonus);
                 }
             }
         }
@@ -6446,6 +6461,7 @@ fn negamax(
     // Full enemy attack map, deferred past TB, cuckoo, TT, Razoring, and RFP
     // cutoffs. Reuses `enemy_pawn_attacks` computed above.
     let enemy_attacks: u64 = board.attacks_by_color_with_pawns(them_color, enemy_pawn_attacks);
+    info.ply_state[ply_u].enemy_attacks = enemy_attacks;
     let any_threat_count = popcount(enemy_attacks & stm_non_pawn) as i32;
     let our_king_sq = board.king_sq(us);
     let king_zone = crate::attacks::king_attacks(our_king_sq as u32) | (1u64 << our_king_sq);
