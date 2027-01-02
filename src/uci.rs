@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::board::Board;
 use crate::search::*;
@@ -290,6 +290,12 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
     let mut ponder_bank_ms: u64 = 0;
     let mut last_hit = false;
     let mut last_tm: Option<LastMoveTm> = None;
+    // Per-move clock latency. `move_start_us` is when our current move's
+    // clock started from our side (`go` received, or `ponderhit`); the next
+    // `go` pairs it with the bestmove stamp to get our think time, and the
+    // GUI's clock drop minus that think time is the latency sample.
+    let mut move_start_us: Option<u64> = None;
+    let mut move_latency_ms: Option<u64> = None;
     let mut opening_book: Option<crate::book::OpeningBook> = None;
     let mut use_book = true;
     let mut syzygy: Option<std::sync::Arc<crate::tb::SyzygyTB>> = None;
@@ -471,6 +477,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 eprintln!("TREESTATS totals nodes:{} qnodes:{}", total, s.qnodes);
             }
             "go" => {
+                let go_received_us = now_us();
                 // Wait for any pending search to finish first. If we're abandoning
                 // a ponder (predicted opp move didn't happen), suppress its
                 // bestmove emit — it's for the predicted position, not whatever
@@ -639,7 +646,9 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                                          depth, depth, score_str, pv_str);
                                 if !is_ponder {
                                     println!("bestmove {}", tb_pv[0]);
+                                    stamp_bestmove();
                                     last_tm = None; // root TB move: not a searched move
+                                    move_start_us = None;
                                     continue;
                                 }
                                 // During ponder: info line emitted as a seed
@@ -665,7 +674,9 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                             // built-in book.
                             println!("info depth 1 seldepth 1 score cp 0 nodes 0 nps 0 time 0 pv {}", uci);
                             println!("bestmove {}", uci);
+                            stamp_bestmove();
                             last_tm = None; // book moves never enter the ponder bank
+                            move_start_us = None;
                             continue;
                         }
                     }
@@ -679,12 +690,23 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                     } else {
                         (limits.btime, limits.binc, limits.wtime)
                     };
+                    let think_ms = move_start_us.take().and_then(|start| {
+                        let emitted = LAST_BESTMOVE_US.load(Ordering::Acquire);
+                        (emitted >= start).then(|| (emitted - start) / 1000)
+                    });
                     if let Some(prev) = last_tm.take() {
+                        if let Some(think) = think_ms {
+                            if prev.stm == stm && our_time > 0 {
+                                if let Some(lat) = latency_sample(prev.our_time, prev.our_inc, our_time, think) {
+                                    move_latency_ms = Some(latency_update(move_latency_ms, lat));
+                                }
+                            }
+                        }
                         if last_hit && prev.stm == stm && our_time > 0 {
                             let (planned, _, _, _) = crate::search::compute_tm_budgets_credited(
                                 prev.our_time, prev.our_inc, prev.movestogo, info.move_overhead,
                                 prev.fullmove, crate::search::ponder_enabled(), prev.opp_time,
-                                prev.credit);
+                                prev.credit, prev.latency);
                             let consumed = (prev.our_time + prev.our_inc).saturating_sub(our_time);
                             ponder_bank_ms = (ponder_bank_ms + planned).saturating_sub(consumed);
                         }
@@ -697,6 +719,10 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                     };
                     ponder_bank_ms -= credit;
                     limits.tm_credit_ms = credit;
+                    limits.move_latency_ms = move_latency_ms.unwrap_or(0);
+                    if !is_ponder {
+                        move_start_us = Some(go_received_us);
+                    }
                     if credit > 0 && crate::search::TM_DEBUG.load(Ordering::Relaxed) {
                         eprintln!("PONDER_BANK credit={}ms bank_left={}ms", credit, ponder_bank_ms);
                     }
@@ -704,6 +730,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                         last_tm = Some(LastMoveTm {
                             stm, our_time, our_inc, opp_time,
                             movestogo: limits.movestogo, fullmove: board.fullmove, credit,
+                            latency: limits.move_latency_ms,
                         });
                     }
                 }
@@ -748,6 +775,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 if info.nnue_net.is_none() {
                     println!("info string ERROR: No NNUE net loaded! An NNUE net is required.");
                     println!("bestmove 0000");
+                    stamp_bestmove();
                     continue;
                 }
 
@@ -1036,6 +1064,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                             // Skip emit. Caller's new go owns the next bestmove.
                         } else if pv_consistent {
                             println!("bestmove {} ponder {}", search_board.uci_move(best_move), search_board.uci_move(si.pv_table[0][1]));
+                            stamp_bestmove();
                         } else {
                             // P4: no usable pv[1] (short PV / dropped illegal
                             // hint / SMP-vote inconsistency) — manufacture a
@@ -1058,8 +1087,10 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                                         move_to_uci(hint), move_to_uci(best_move), n);
                                 }
                                 println!("bestmove {} ponder {}", search_board.uci_move(best_move), search_board.uci_move(hint));
+                                stamp_bestmove();
                             } else {
                                 println!("bestmove {}", search_board.uci_move(best_move));
+                                stamp_bestmove();
                             }
                         }
                         // Explicit flush: default stdout is LineWriter which *should*
@@ -1134,6 +1165,9 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 }
             }
             "ponderhit" => {
+                // Our clock is running from here: this move's think time
+                // starts now, not at the `go ponder`.
+                move_start_us = Some(now_us());
                 // Ponderhit means our predicted move was played — this is NOT a
                 // pondermiss. Clear the pending flag in case a stale `stop`
                 // somehow set it (shouldn't happen in protocol, but defensive).
@@ -1191,6 +1225,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                                     crate::tt::format_uci_score(root_tb_report_score(wdl), crate::tt::wdl_material(&board));
                                 println!("info depth 1 seldepth 1 {} tbhits 1 pv {}", score_str, tb_move_str);
                                 println!("bestmove {}", tb_move_str);
+                                stamp_bestmove();
                                 continue;
                             }
                         }
@@ -1243,7 +1278,8 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                         };
                         let (soft, hard, _max_time, floor) = crate::search::compute_tm_budgets_credited(
                             our_time, our_inc, pl.movestogo, overhead, board.fullmove,
-                            crate::search::ponder_enabled(), opp_time, pl.tm_credit_ms);
+                            crate::search::ponder_enabled(), opp_time, pl.tm_credit_ms,
+                            pl.move_latency_ms);
                         last_hit = true;
 
                         // Instant-reply gate inputs (P1): the ponder search's
@@ -1718,6 +1754,50 @@ const PONDER_BANK_SPREAD: u64 = 8;
 
 /// The clock and budget inputs of the last searched move, kept so the next
 /// `go` can measure what that move actually took off our clock.
+/// When the latest `bestmove` line was written, in microseconds since
+/// `uci_epoch()`. The UCI loop compares it with the GUI's clocks to measure
+/// how much each move costs on our clock beyond our own think time.
+static LAST_BESTMOVE_US: AtomicU64 = AtomicU64::new(0);
+
+fn uci_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+fn now_us() -> u64 {
+    uci_epoch().elapsed().as_micros() as u64
+}
+
+/// Record that a `bestmove` line was just written.
+fn stamp_bestmove() {
+    LAST_BESTMOVE_US.store(now_us(), Ordering::Release);
+}
+
+/// Latency samples above this are discarded as GUI artefacts (a paused or
+/// reconnecting client), not per-move cost. Two seconds is ten times the
+/// worst sustained per-move cost seen on lichess (draw-offer moves, ~200 ms).
+const LATENCY_SAMPLE_MAX_MS: u64 = 2000;
+
+/// One per-move clock-latency sample: what our clock lost on the last move
+/// (`prev` clock + increment, minus the clock now) less our own think time,
+/// or None when the GUI's clock gained (a new game) or the sample is an
+/// outlier.
+fn latency_sample(prev_time: u64, prev_inc: u64, our_time: u64, think_ms: u64) -> Option<u64> {
+    let consumed = (prev_time + prev_inc).checked_sub(our_time)?;
+    let lat = consumed.saturating_sub(think_ms);
+    (lat <= LATENCY_SAMPLE_MAX_MS).then_some(lat)
+}
+
+/// Moving average of latency samples: a quarter weight on the newest, so a
+/// change of conditions (a draw offer riding on every move, a slower host)
+/// shows within a few moves while one slow move moves it little.
+fn latency_update(avg: Option<u64>, sample: u64) -> u64 {
+    match avg {
+        None => sample,
+        Some(a) => (a * 3 + sample) / 4,
+    }
+}
+
 struct LastMoveTm {
     stm: u8,
     our_time: u64,
@@ -1726,6 +1806,7 @@ struct LastMoveTm {
     movestogo: u32,
     fullmove: u16,
     credit: u64,
+    latency: u64,
 }
 
 /// The moves after `searchmoves` in a `go` command, up to the next `go`
@@ -2179,6 +2260,27 @@ pub fn parse_uci_move(board: &Board, s: &str) -> Option<Move> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_sample_is_clock_drop_less_think() {
+        // 30+0: clock 10_000 -> 9_755 while we thought 200 ms: 45 ms latency.
+        assert_eq!(latency_sample(10_000, 0, 9_755, 200), Some(45));
+        // Increment is credited before the drop is measured.
+        assert_eq!(latency_sample(10_000, 1_000, 10_755, 200), Some(45));
+        // A clock that grew (new game) is no sample.
+        assert_eq!(latency_sample(10_000, 0, 30_000, 0), None);
+        // Think time above the drop (timer granularity) floors at zero.
+        assert_eq!(latency_sample(10_000, 0, 9_900, 150), Some(0));
+        // A paused client is not per-move cost.
+        assert_eq!(latency_sample(30_000, 0, 20_000, 100), None);
+    }
+
+    #[test]
+    fn latency_average_weights_newest_by_a_quarter() {
+        assert_eq!(latency_update(None, 40), 40);
+        assert_eq!(latency_update(Some(40), 200), 80);
+        assert_eq!(latency_update(Some(80), 40), 70);
+    }
 
     fn init() { crate::init(); }
 
