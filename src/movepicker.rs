@@ -310,6 +310,14 @@ pub struct MovePicker {
     pub threat_sq: i32,
 }
 
+/// Percent weights of continuation plies 1, 2, 4 and 6, and of pawn history,
+/// in quiet ordering.
+#[inline]
+fn quiet_order_weights() -> ([i32; 4], i32) {
+    use crate::search::{tp, ORDER_CONT1_PCT, ORDER_CONT2_PCT, ORDER_CONT4_PCT, ORDER_CONT6_PCT, ORDER_PAWN_PCT};
+    ([tp(&ORDER_CONT1_PCT), tp(&ORDER_CONT2_PCT), tp(&ORDER_CONT4_PCT), tp(&ORDER_CONT6_PCT)], tp(&ORDER_PAWN_PCT))
+}
+
 impl MovePicker {
     /// Resolve continuation-history sub-table pointers at plies 1, 2, 4, 6 back.
     #[inline]
@@ -664,9 +672,7 @@ impl MovePicker {
         // tunable loads and board-derived bitboards. Pure loads with no
         // side effects — the per-move scoring arithmetic is unchanged.
         use std::sync::atomic::Ordering;
-        let cm = crate::search::tp10(&crate::search::CONT_HIST_MULT_10X);
-        let cont_weights = [cm, cm, 1i32, 1]; // ply-1, ply-2, ply-4, ply-6
-        let pw = crate::search::tp10(&crate::search::PAWN_HIST_MULT_10X);
+        let (cont_weights, pw) = quiet_order_weights();
         let null_threat_escape_bonus = crate::search::NULL_THREAT_ESCAPE_BONUS.load(Ordering::Relaxed);
         let escape_bonus_q = crate::search::ESCAPE_BONUS_Q.load(Ordering::Relaxed);
         let escape_bonus_r = crate::search::ESCAPE_BONUS_R.load(Ordering::Relaxed);
@@ -787,14 +793,14 @@ impl MovePicker {
                 history.main[0][0][from as usize][to as usize] as i32
             };
 
-            // Continuation history: plies 1,2 at CONT_HIST_MULT weight, plies 4,6 at 1x weight.
-            // Matches Obsidian/Alexandria/Berserk pattern (default 3).
+            // Continuation history (plies 1, 2, 4, 6) and pawn history, each
+            // at its ORDER_*_PCT weight.
+            let mut context = pw * pawn_plane[gp][to as usize] as i32;
             for (plane, &w) in cont_planes.iter().zip(cont_weights.iter()) {
-                score += w * plane[gp][to as usize].load(Ordering::Relaxed) as i32;
+                context += w * plane[gp][to as usize].load(Ordering::Relaxed) as i32;
             }
 
-            // Pawn history (weight tunable via PAWN_HIST_MULT_10X)
-            score += pw * pawn_plane[gp][to as usize] as i32;
+            score += context / 100;
 
             // Expected eval change of the move (1/16 cp units).
             score += history.eval_gain[gp][to as usize] as i32 * gain_weight / 16;
@@ -984,9 +990,7 @@ impl MovePicker {
 
         // Per-node tunable loads hoisted out of the scoring loop (pure
         // atomic loads — quiet-branch arithmetic unchanged).
-        let cm = crate::search::tp10(&crate::search::CONT_HIST_MULT_10X);
-        let cont_weights = [cm, cm, 1i32, 1]; // ply-1, ply-2, ply-4, ply-6
-        let pw = crate::search::tp10(&crate::search::PAWN_HIST_MULT_10X);
+        let (cont_weights, pw) = quiet_order_weights();
         let cont_hist_subs = self.resolve_cont_hist_subs();
 
         for i in 0..n {
@@ -1021,14 +1025,14 @@ impl MovePicker {
                 // Quiet: history + continuation history + pawn history
                 let piece = board.piece_at(from);
 
-                let mut s = history.main_score(from, to, self.threats);
+                let mut context = 0i32;
 
                 if piece != NO_PIECE {
                     let gp = go_piece(piece);
                     for (i, &w) in cont_weights.iter().enumerate() {
                         if let Some(sub_ptr) = cont_hist_subs[i] {
                             let sub = unsafe { &*sub_ptr };
-                            s += w * sub[gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32;
+                            context += w * sub[gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32;
                         }
                     }
                 }
@@ -1036,11 +1040,11 @@ impl MovePicker {
                 if let Some(ph_ptr) = self.pawn_hist_ptr {
                     if piece != NO_PIECE {
                         let ph = unsafe { &*ph_ptr };
-                        s += pw * ph[go_piece(piece)][to as usize] as i32;
+                        context += pw * ph[go_piece(piece)][to as usize] as i32;
                     }
                 }
 
-                s
+                history.main_score(from, to, self.threats) + context / 100
             };
 
             self.scores[i].write(score);
