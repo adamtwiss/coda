@@ -3081,6 +3081,25 @@ fn lmr_reduction(depth: i32, moves: i32) -> i32 {
     LMR_TABLE[d][m].load(Ordering::Relaxed)
 }
 
+/// History's share of a quiet move's reduction, in LMR_SCALE units (positive =
+/// reduce less): main history plus continuation history at plies 1 and 2,
+/// weighted by LMR_*_PCT. `prev` holds the (piece, to) of those two plies.
+#[inline]
+fn quiet_reduction_history(
+    info: &SearchInfo, piece: u8, from: u8, to: u8, enemy_attacks: u64, prev: [(usize, usize); 2],
+) -> i32 {
+    let mut score = info.history.main_score(from, to, enemy_attacks) * tp(&LMR_MAIN_PCT);
+    if piece != NO_PIECE {
+        let gp = go_piece(piece);
+        for ((p, t), weight) in prev.into_iter().zip([tp(&LMR_CONT1_PCT), tp(&LMR_CONT2_PCT)]) {
+            if p < crate::movepicker::CONT_PLANES {
+                score += info.cont.t[p][t][gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32 * weight;
+            }
+        }
+    }
+    score / 100 * LMR_SCALE / tp(&LMR_HIST_DIV)
+}
+
 /// Reduce a competitive TT move less when the excluded-move verification
 /// returned only the null-window boundary.  Such a result proves an
 /// alternative reaches `singular_beta`, but carries no fail-soft evidence
@@ -6929,9 +6948,17 @@ fn negamax(
 
                     // Estimated LMR depth shared by Futility and SEE-quiet
                     // (only computed for non-root, non-check, non-mate quiets).
+                    // It carries the history adjustment LMR will make, so a quiet with a
+                    // bad record is judged at the shallower depth it would really get.
                     let lmr_d = if move_count > 1 && depth >= 2 {
-                        let r = lmr_reduction((depth as usize).min(63) as i32, (move_count as usize).min(63) as i32) / LMR_SCALE;
-                        if r > 0 { (depth - r).max(1) } else { depth }
+                        let table = lmr_reduction((depth as usize).min(63) as i32, (move_count as usize).min(63) as i32);
+                        if table >= LMR_SCALE {
+                            let hist_adj = quiet_reduction_history(info, board.piece_at(from), from, to, enemy_attacks,
+                                [(prev_piece_for_cont, prev_to_for_cont as usize), (prev2_piece_for_cont, prev2_to_for_cont as usize)]);
+                            (depth - (table - hist_adj) / LMR_SCALE).clamp(1, depth)
+                        } else {
+                            depth
+                        }
                     } else {
                         depth
                     };
@@ -7370,21 +7397,9 @@ let singular_beta = tt_score_local - depth * tp(&SE_MARGIN_PCT) / 100;
                     }
                 }
 
-                // History adjustment: main and continuation plies 1 and 2, weighted
-                // by LMR_*_PCT. Pawn history is left to move ordering.
-                let mut hist_score = info.history.main_score(from, to, enemy_attacks) * tp(&LMR_MAIN_PCT);
-                if moved_piece != NO_PIECE {
-                    let gp = go_piece(moved_piece);
-                    if prev_piece_for_cont < crate::movepicker::CONT_PLANES {
-                        hist_score += info.cont.t[prev_piece_for_cont][prev_to_for_cont as usize][gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32
-                            * tp(&LMR_CONT1_PCT);
-                    }
-                    if prev2_piece_for_cont < crate::movepicker::CONT_PLANES {
-                        hist_score += info.cont.t[prev2_piece_for_cont][prev2_to_for_cont as usize][gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32
-                            * tp(&LMR_CONT2_PCT);
-                    }
-                }
-                let hist_adj = hist_score / 100 * LMR_SCALE / tp(&LMR_HIST_DIV);
+                // History adjustment. Pawn history is left to move ordering.
+                let hist_adj = quiet_reduction_history(info, moved_piece, from, to, enemy_attacks,
+                    [(prev_piece_for_cont, prev_to_for_cont as usize), (prev2_piece_for_cont, prev2_to_for_cont as usize)]);
                 reduction -= hist_adj;
 
                 // Child-eval LMR.
